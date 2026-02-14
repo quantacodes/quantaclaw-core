@@ -83,6 +83,22 @@ done
 # === Step 3: Write ALL config in one SSH command ===
 # CRITICAL: Include session.dmScope in initial config — do NOT add it later via restart.
 # Restarting gateway while agent is mid-response kills the run and can cause crash-loop.
+# === Step 2.5: Disable apt-daily-upgrade ===
+# CRITICAL: Ubuntu 24.04's unattended-upgrades triggers `systemctl daemon-reexec`
+# which kills ALL user services including our gateway. This causes the gateway to
+# restart every ~20s after boot. Disable and mask it.
+echo -e "${YELLOW}🔒 Disabling apt-daily-upgrade (kills user services)...${NC}"
+ssh $SSH_OPTS "root@$SERVER_IP" "
+systemctl disable apt-daily-upgrade.timer apt-daily.timer 2>/dev/null
+systemctl stop apt-daily-upgrade.timer apt-daily.timer apt-daily-upgrade.service 2>/dev/null
+systemctl mask apt-daily-upgrade.service apt-daily.service 2>/dev/null
+echo DONE
+"
+log_step "apt_daily_disabled"
+
+# === Step 3: Write ALL config in one SSH command ===
+# CRITICAL: Include session.dmScope in initial config — do NOT add it later via restart.
+# Restarting gateway while agent is mid-response kills the run and can cause crash-loop.
 echo -e "${YELLOW}📝 Injecting config + auth + env...${NC}"
 
 CONFIG_JSON=$(python3 -c "
