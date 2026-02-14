@@ -1,0 +1,451 @@
+/**
+ * SaaS Control Plane API Server.
+ *
+ * Bun/Hono server that handles:
+ * - Customer provisioning (called by onboarding agent or LS webhook)
+ * - Customer deprovisioning
+ * - Customer info + usage queries
+ * - Lemon Squeezy webhook events
+ * - Health checks
+ *
+ * Internal API — not exposed to customers directly.
+ */
+
+import { Hono } from "hono";
+import { logger } from "hono/logger";
+
+import { getDb, initializeDb } from "../db/db.js";
+import {
+  getCustomerById,
+  getCustomerByChatId,
+  getCustomerByLsCustomerId,
+  updateCustomer,
+  listCustomers,
+  countCustomers,
+  getUsageHistory,
+  getAuditHistory,
+  logProvisioningEvent,
+  logEvent,
+  type Plan,
+} from "../db/queries.js";
+import { provisionCustomer } from "../provisioning/provision.js";
+import { deprovisionCustomer } from "../provisioning/deprovision.js";
+import { updateAuditCronSchedule } from "../provisioning/cron.js";
+import { redactApiKeys } from "../provisioning/security.js";
+import { apiKeyAuth } from "./middleware/auth.js";
+
+// ─── App Setup ───────────────────────────────────────────────────
+
+const app = new Hono();
+
+app.use(
+  "*",
+  logger((message) => {
+    console.log(redactApiKeys(message));
+  }),
+);
+
+// Initialize database
+const db = getDb();
+initializeDb(db);
+
+// ─── Health Check ────────────────────────────────────────────────
+
+app.get("/health", (c) => {
+  const activeCustomers = countCustomers(db, { status: "active" });
+  return c.json({
+    status: "ok",
+    service: "seo-agent-saas",
+    customers: activeCustomers,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// ─── Protected API Routes ────────────────────────────────────────
+
+const api = new Hono();
+api.use("*", apiKeyAuth);
+
+// ─── Provision ───────────────────────────────────────────────────
+
+api.post("/provision", async (c) => {
+  try {
+    const body = await c.req.json<{
+      telegram_chat_id: string;
+      site_url: string;
+      email?: string;
+      plan?: string;
+    }>();
+
+    if (!body.telegram_chat_id || !body.site_url) {
+      return c.json(
+        { error: "Missing required fields: telegram_chat_id, site_url" },
+        400,
+      );
+    }
+
+    const result = await provisionCustomer(db, {
+      chatId: body.telegram_chat_id,
+      siteUrl: body.site_url,
+      email: body.email,
+      plan: body.plan as Plan | undefined,
+    });
+
+    return c.json(
+      {
+        success: true,
+        customer_id: result.customerId,
+        agent_id: result.agentId,
+        workspace: result.workspacePath,
+        cron_job_id: result.cronJobId,
+      },
+      201,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    return c.json({ error: redactApiKeys(message) }, 500);
+  }
+});
+
+// ─── Deprovision ─────────────────────────────────────────────────
+
+api.post("/deprovision", async (c) => {
+  try {
+    const body = await c.req.json<{ customer_id: string }>();
+
+    if (!body.customer_id) {
+      return c.json({ error: "Missing required field: customer_id" }, 400);
+    }
+
+    const result = await deprovisionCustomer(db, body.customer_id);
+    return c.json({ success: true, ...result });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    if (message.includes("not found")) {
+      return c.json({ error: message }, 404);
+    }
+    return c.json({ error: redactApiKeys(message) }, 500);
+  }
+});
+
+// ─── Customer Info ───────────────────────────────────────────────
+
+api.get("/customers", (c) => {
+  const status = c.req.query("status") as string | undefined;
+  const plan = c.req.query("plan") as string | undefined;
+
+  const customers = listCustomers(db, {
+    status: status as any,
+    plan: plan as Plan | undefined,
+  });
+
+  return c.json({ customers, total: customers.length });
+});
+
+api.get("/customers/:id", (c) => {
+  const id = c.req.param("id");
+  const customer = getCustomerById(db, id);
+
+  if (!customer) {
+    return c.json({ error: `Customer ${id} not found` }, 404);
+  }
+
+  return c.json({ customer });
+});
+
+api.get("/customers/:id/usage", (c) => {
+  const id = c.req.param("id");
+  const limit = parseInt(c.req.query("limit") ?? "30", 10);
+
+  const customer = getCustomerById(db, id);
+  if (!customer) {
+    return c.json({ error: `Customer ${id} not found` }, 404);
+  }
+
+  const usage = getUsageHistory(db, id, limit);
+  const audits = getAuditHistory(db, id, limit);
+
+  return c.json({ customer_id: id, usage, audits });
+});
+
+// ─── Customer Lookup by Chat ID ──────────────────────────────────
+
+api.get("/lookup/chat/:chatId", (c) => {
+  const chatId = c.req.param("chatId");
+  const customer = getCustomerByChatId(db, chatId);
+
+  if (!customer) {
+    return c.json({ found: false });
+  }
+
+  return c.json({ found: true, customer });
+});
+
+// ─── Lemon Squeezy Webhooks ──────────────────────────────────────
+
+const LS_WEBHOOK_SECRET = process.env["LS_WEBHOOK_SECRET"] ?? "";
+
+/**
+ * Verify Lemon Squeezy webhook signature.
+ * LS uses HMAC SHA-256 with the webhook secret.
+ */
+async function verifyLsSignature(
+  body: string,
+  signature: string,
+): Promise<boolean> {
+  if (!LS_WEBHOOK_SECRET) {
+    console.warn("LS_WEBHOOK_SECRET not set — skipping signature verification");
+    return true; // Allow in dev
+  }
+
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(LS_WEBHOOK_SECRET),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+
+  const sig = await crypto.subtle.sign("HMAC", key, encoder.encode(body));
+  const expected = Array.from(new Uint8Array(sig))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+  return expected === signature;
+}
+
+/** Plan mapping from LS variant names */
+const LS_PLAN_MAP: Record<string, Plan> = {
+  "SEO Agent Starter": "starter",
+  "SEO Agent Pro": "pro",
+  "SEO Agent Agency": "agency",
+  "SEO Agent Founding": "founding",
+};
+
+app.post("/webhooks/lemonsqueezy", async (c) => {
+  try {
+    const rawBody = await c.req.text();
+    const signature = c.req.header("x-signature") ?? "";
+
+    // Verify signature
+    const valid = await verifyLsSignature(rawBody, signature);
+    if (!valid) {
+      return c.json({ error: "Invalid signature" }, 401);
+    }
+
+    const event = JSON.parse(rawBody) as {
+      meta: {
+        event_name: string;
+        custom_data?: {
+          telegram_chat_id?: string;
+          site_url?: string;
+        };
+      };
+      data: {
+        id: string;
+        attributes: {
+          customer_id: number;
+          variant_name?: string;
+          user_email?: string;
+          status?: string;
+          [key: string]: unknown;
+        };
+      };
+    };
+
+    const eventName = event.meta.event_name;
+    safeLog.info(`LS webhook: ${eventName}`);
+
+    switch (eventName) {
+      case "subscription_created": {
+        const attrs = event.data.attributes;
+        const customData = event.meta.custom_data;
+        const chatId = customData?.telegram_chat_id;
+        const siteUrl = customData?.site_url;
+
+        if (!chatId || !siteUrl) {
+          console.error("LS webhook: missing custom_data (telegram_chat_id or site_url)");
+          return c.json({ received: true, warning: "missing custom_data" });
+        }
+
+        const variantName = attrs.variant_name ?? "SEO Agent Starter";
+        const plan = LS_PLAN_MAP[variantName] ?? "starter";
+
+        // Check if customer already exists (idempotent)
+        const existing = getCustomerByChatId(db, chatId);
+        if (existing) {
+          // Update with LS billing info
+          updateCustomer(db, existing.id, {
+            ls_customer_id: String(attrs.customer_id),
+            ls_subscription_id: String(event.data.id),
+            plan,
+            status: "active",
+          });
+
+          logEvent(db, existing.id, "billing", {
+            event: "subscription_created",
+            plan,
+            ls_subscription_id: event.data.id,
+          });
+
+          return c.json({ received: true, action: "updated_existing", customer_id: existing.id });
+        }
+
+        // Provision new customer
+        const result = await provisionCustomer(db, {
+          chatId,
+          siteUrl,
+          email: attrs.user_email,
+          plan,
+        });
+
+        // Update with LS billing info
+        updateCustomer(db, result.customerId, {
+          ls_customer_id: String(attrs.customer_id),
+          ls_subscription_id: String(event.data.id),
+        });
+
+        logEvent(db, result.customerId, "billing", {
+          event: "subscription_created",
+          plan,
+          ls_subscription_id: event.data.id,
+        });
+
+        return c.json({
+          received: true,
+          action: "provisioned",
+          customer_id: result.customerId,
+          plan,
+        });
+      }
+
+      case "subscription_updated": {
+        const attrs = event.data.attributes;
+        const lsCustomerId = String(attrs.customer_id);
+        const customer = getCustomerByLsCustomerId(db, lsCustomerId);
+
+        if (!customer) {
+          return c.json({ received: true, warning: "customer not found" });
+        }
+
+        const variantName = attrs.variant_name ?? "";
+        const newPlan = LS_PLAN_MAP[variantName];
+
+        if (newPlan && newPlan !== customer.plan) {
+          // Plan upgrade/downgrade
+          updateCustomer(db, customer.id, { plan: newPlan });
+
+          // Update cron schedule if plan changed
+          if (customer.audit_cron_id) {
+            const cronResult = await updateAuditCronSchedule(
+              customer.agent_id,
+              customer.id,
+              customer.telegram_chat_id,
+              customer.audit_cron_id,
+              newPlan,
+            );
+            if (cronResult.success && cronResult.jobId) {
+              updateCustomer(db, customer.id, { audit_cron_id: cronResult.jobId });
+            }
+          }
+
+          logEvent(db, customer.id, "billing", {
+            event: "plan_changed",
+            from: customer.plan,
+            to: newPlan,
+          });
+        }
+
+        return c.json({ received: true, action: "updated" });
+      }
+
+      case "subscription_cancelled": {
+        const attrs = event.data.attributes;
+        const lsCustomerId = String(attrs.customer_id);
+        const customer = getCustomerByLsCustomerId(db, lsCustomerId);
+
+        if (!customer) {
+          return c.json({ received: true, warning: "customer not found" });
+        }
+
+        await deprovisionCustomer(db, customer.id);
+
+        logEvent(db, customer.id, "billing", {
+          event: "subscription_cancelled",
+          ls_subscription_id: event.data.id,
+        });
+
+        return c.json({
+          received: true,
+          action: "deprovisioned",
+          customer_id: customer.id,
+        });
+      }
+
+      case "subscription_payment_failed": {
+        const attrs = event.data.attributes;
+        const lsCustomerId = String(attrs.customer_id);
+        const customer = getCustomerByLsCustomerId(db, lsCustomerId);
+
+        if (customer) {
+          updateCustomer(db, customer.id, { status: "suspended" });
+          logEvent(db, customer.id, "billing", {
+            event: "payment_failed",
+          });
+        }
+
+        return c.json({ received: true, action: "suspended" });
+      }
+
+      case "subscription_payment_success": {
+        const attrs = event.data.attributes;
+        const lsCustomerId = String(attrs.customer_id);
+        const customer = getCustomerByLsCustomerId(db, lsCustomerId);
+
+        if (customer && customer.status === "suspended") {
+          updateCustomer(db, customer.id, { status: "active" });
+          logEvent(db, customer.id, "billing", {
+            event: "payment_success_reactivated",
+          });
+        }
+
+        return c.json({ received: true, action: "payment_recorded" });
+      }
+
+      default:
+        return c.json({ received: true, action: "ignored", event: eventName });
+    }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    console.error("LS webhook error:", redactApiKeys(message));
+    return c.json({ error: "Webhook processing failed" }, 500);
+  }
+});
+
+// ─── Mount Routes ────────────────────────────────────────────────
+
+app.route("/api", api);
+
+// ─── Export & Start ──────────────────────────────────────────────
+
+export default app;
+export { app };
+
+const port = parseInt(process.env["SEO_SAAS_PORT"] ?? "3000", 10);
+
+if (import.meta.main) {
+  console.log(`🦐 SEO Agent SaaS API starting on port ${port}...`);
+  Bun.serve({
+    fetch: app.fetch,
+    port,
+  });
+  console.log(`✅ Server running at http://localhost:${port}`);
+}
+
+// Re-export safeLog for use in webhooks
+const safeLog = {
+  info: (...args: unknown[]) => console.log("[INFO]", ...args),
+  warn: (...args: unknown[]) => console.warn("[WARN]", ...args),
+  error: (...args: unknown[]) => console.error("[ERROR]", ...args),
+};
