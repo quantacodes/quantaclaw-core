@@ -10,6 +10,9 @@
  * Then starts the gateway and cleans up secrets from metadata cache.
  */
 
+import { readFileSync } from "fs";
+import { join, dirname } from "path";
+import { fileURLToPath } from "url";
 import {
   createServer,
   findServerByName,
@@ -24,6 +27,19 @@ import {
   updateDeploymentState,
   getDeploymentByServerId,
 } from "../db/queries.js";
+
+// ─── Template Loading ────────────────────────────────────────────
+
+const __dirname = dirname(fileURLToPath(import.meta.url));
+const TEMPLATES_DIR = join(__dirname, "..", "..", "templates");
+
+function loadTemplate(name: string): string {
+  try {
+    return readFileSync(join(TEMPLATES_DIR, name), "utf-8");
+  } catch {
+    return "";
+  }
+}
 
 // ─── Input Validation ────────────────────────────────────────────
 
@@ -118,6 +134,16 @@ function generateUserData(input: DeployInput): string {
     ? Buffer.from(input.seomcpApiKey).toString("base64")
     : "";
 
+  // Load and encode templates for injection (in case snapshot doesn't have them)
+  const toolsMd = loadTemplate("TOOLS.md");
+  const heartbeatMd = loadTemplate("HEARTBEAT.md");
+  const skillMd = loadTemplate("skills/seo-tools/SKILL.md");
+  const ocConfig = loadTemplate("openclaw.json");
+  const toolsMdB64 = toolsMd ? Buffer.from(toolsMd).toString("base64") : "";
+  const heartbeatMdB64 = heartbeatMd ? Buffer.from(heartbeatMd).toString("base64") : "";
+  const skillMdB64 = skillMd ? Buffer.from(skillMd).toString("base64") : "";
+  const ocConfigB64 = ocConfig ? Buffer.from(ocConfig).toString("base64") : "";
+
   return `#!/bin/bash
 set -euo pipefail
 exec > /var/log/openclaw-deploy.log 2>&1
@@ -153,13 +179,57 @@ for fpath in ['/root/workspace/SOUL.md', '/root/workspace/AGENTS.md', '/root/wor
         p.write_text(txt)
 " "$BOT_NAME" "$SITE_URL"
 unset BOT_NAME SITE_URL
-echo "[$(date -u)] SOUL.md + AGENTS.md + TOOLS.md + HEARTBEAT.md customized"
+echo "[$(date -u)] SOUL.md + AGENTS.md customized"
 
 # Step 2.55: Create data directories for audit storage
 mkdir -p /root/workspace/data/reports
 echo "[$(date -u)] Data directories created"
 
-# Step 2.6: Write seomcp.dev API key for SEO tool access
+# Step 2.6: Inject additional templates (TOOLS.md, HEARTBEAT.md, skill, config)
+TOOLS_B64='${toolsMdB64}'
+HEARTBEAT_B64='${heartbeatMdB64}'
+SKILL_B64='${skillMdB64}'
+OCCONFIG_B64='${ocConfigB64}'
+
+if [ -n "$TOOLS_B64" ]; then
+  echo "$TOOLS_B64" | base64 -d > /root/workspace/TOOLS.md
+  python3 -c "
+import sys, pathlib
+p = pathlib.Path('/root/workspace/TOOLS.md')
+txt = p.read_text()
+txt = txt.replace('{{BOT_NAME}}', sys.argv[1]).replace('{{SITE_URL}}', sys.argv[2]).replace('{{PLAN}}', 'starter')
+p.write_text(txt)
+" "$(echo '${botNameB64}' | base64 -d)" "$(echo '${siteUrlB64}' | base64 -d)"
+  echo "[$(date -u)] TOOLS.md written"
+fi
+
+if [ -n "$HEARTBEAT_B64" ]; then
+  echo "$HEARTBEAT_B64" | base64 -d > /root/workspace/HEARTBEAT.md
+  python3 -c "
+import sys, pathlib
+p = pathlib.Path('/root/workspace/HEARTBEAT.md')
+txt = p.read_text()
+txt = txt.replace('{{BOT_NAME}}', sys.argv[1]).replace('{{SITE_URL}}', sys.argv[2]).replace('{{PLAN}}', 'starter')
+p.write_text(txt)
+" "$(echo '${botNameB64}' | base64 -d)" "$(echo '${siteUrlB64}' | base64 -d)"
+  echo "[$(date -u)] HEARTBEAT.md written"
+fi
+
+if [ -n "$SKILL_B64" ]; then
+  mkdir -p /root/workspace/skills/seo-tools
+  echo "$SKILL_B64" | base64 -d > /root/workspace/skills/seo-tools/SKILL.md
+  echo "[$(date -u)] SEO tools skill written"
+fi
+
+if [ -n "$OCCONFIG_B64" ]; then
+  echo "$OCCONFIG_B64" | base64 -d > /root/.openclaw/openclaw.json
+  chmod 600 /root/.openclaw/openclaw.json
+  echo "[$(date -u)] OpenClaw config written"
+fi
+
+unset TOOLS_B64 HEARTBEAT_B64 SKILL_B64 OCCONFIG_B64
+
+# Step 2.8: Write seomcp.dev API key for SEO tool access
 SEOMCP_KEY_B64='${seomcpKeyB64}'
 if [ -n "$SEOMCP_KEY_B64" ]; then
   SEOMCP_KEY=$(echo "$SEOMCP_KEY_B64" | base64 -d)
