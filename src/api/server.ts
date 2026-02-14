@@ -32,6 +32,8 @@ import { provisionCustomer } from "../provisioning/provision.js";
 import { deprovisionCustomer } from "../provisioning/deprovision.js";
 import { updateAuditCronSchedule } from "../provisioning/cron.js";
 import { redactApiKeys } from "../provisioning/security.js";
+import { deployBot, destroyBot, verifyBotTelegram } from "../provisioning/deploy.js";
+import { findServerByName, getServer, listServers } from "../provisioning/hetzner.js";
 import { apiKeyAuth } from "./middleware/auth.js";
 
 // ─── App Setup ───────────────────────────────────────────────────
@@ -420,6 +422,142 @@ app.post("/webhooks/lemonsqueezy", async (c) => {
     const message = error instanceof Error ? error.message : "Unknown error";
     console.error("LS webhook error:", redactApiKeys(message));
     return c.json({ error: "Webhook processing failed" }, 500);
+  }
+});
+
+// ─── Deploy (Hetzner) ────────────────────────────────────────────
+
+api.post("/deploy", async (c) => {
+  try {
+    const body = await c.req.json<{
+      name: string;
+      telegram_token: string;
+      anthropic_key: string;
+      bot_name?: string;
+      site_url?: string;
+    }>();
+
+    if (!body.name || !body.telegram_token || !body.anthropic_key) {
+      return c.json(
+        { error: "Missing required fields: name, telegram_token, anthropic_key" },
+        400,
+      );
+    }
+
+    // Validate server name (Hetzner requirements: a-z, 0-9, hyphens)
+    if (!/^[a-z0-9][a-z0-9-]{0,62}$/.test(body.name)) {
+      return c.json(
+        { error: "Invalid server name. Use lowercase letters, numbers, and hyphens (max 63 chars, must start with letter/number)." },
+        400,
+      );
+    }
+
+    const result = await deployBot({
+      name: body.name,
+      telegramToken: body.telegram_token,
+      anthropicKey: body.anthropic_key,
+      botName: body.bot_name,
+      siteUrl: body.site_url,
+    });
+
+    return c.json(
+      {
+        success: true,
+        server_id: result.serverId,
+        server_ip: result.serverIp,
+        server_name: result.serverName,
+        status: result.status,
+        bot_name: result.botName,
+        site_url: result.siteUrl,
+        created_at: result.createdAt,
+        message: `Server '${result.serverName}' created. Bot will be live in ~90s after cloud-init completes.`,
+        verify_url: `/api/deploy/${result.serverId}/verify`,
+        destroy_url: `/api/deploy/${result.serverId}`,
+      },
+      201,
+    );
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    const status = message.includes("already exists") ? 409 : 500;
+    return c.json({ error: redactApiKeys(message) }, status);
+  }
+});
+
+// ─── Verify Deploy ───────────────────────────────────────────────
+
+api.get("/deploy/:serverId/verify", async (c) => {
+  try {
+    const serverId = parseInt(c.req.param("serverId"), 10);
+    if (isNaN(serverId)) {
+      return c.json({ error: "Invalid server ID" }, 400);
+    }
+
+    const server = await getServer(serverId);
+    if (!server) {
+      return c.json({ error: "Server not found" }, 404);
+    }
+
+    // Check server status
+    const result: Record<string, unknown> = {
+      server_id: server.id,
+      server_name: server.name,
+      server_status: server.status,
+      server_ip: server.public_net.ipv4.ip,
+    };
+
+    // If caller provides telegram_token as query param, verify bot
+    const tgToken = c.req.query("telegram_token");
+    if (tgToken) {
+      const botCheck = await verifyBotTelegram(tgToken);
+      result.bot_ok = botCheck.ok;
+      result.bot_username = botCheck.username;
+    }
+
+    result.ready = server.status === "running";
+    return c.json(result);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    return c.json({ error: redactApiKeys(message) }, 500);
+  }
+});
+
+// ─── Destroy Deploy ──────────────────────────────────────────────
+
+api.delete("/deploy/:serverId", async (c) => {
+  try {
+    const serverId = parseInt(c.req.param("serverId"), 10);
+    if (isNaN(serverId)) {
+      return c.json({ error: "Invalid server ID" }, 400);
+    }
+
+    await destroyBot(serverId);
+    return c.json({ success: true, message: `Server ${serverId} destroyed` });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    return c.json({ error: redactApiKeys(message) }, 500);
+  }
+});
+
+// ─── List Deployed Servers ───────────────────────────────────────
+
+api.get("/deploy", async (c) => {
+  try {
+    const servers = await listServers();
+    return c.json({
+      servers: servers.map((s) => ({
+        id: s.id,
+        name: s.name,
+        status: s.status,
+        ip: s.public_net.ipv4.ip,
+        type: s.server_type.name,
+        location: s.datacenter.location.name,
+        created: s.created,
+      })),
+      total: servers.length,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    return c.json({ error: redactApiKeys(message) }, 500);
   }
 });
 
