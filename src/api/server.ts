@@ -473,6 +473,7 @@ api.post("/deploy", async (c) => {
       bot_name?: string;
       site_url?: string;
       platform?: string;
+      seomcp_api_key?: string;
     }>();
 
     if (!body.name || !body.telegram_token || !body.anthropic_key) {
@@ -506,6 +507,7 @@ api.post("/deploy", async (c) => {
       botName: body.bot_name,
       siteUrl: body.site_url,
       platform: body.platform,
+      seomcpApiKey: body.seomcp_api_key,
     });
 
     return c.json(

@@ -69,6 +69,8 @@ export interface DeployInput {
   siteUrl?: string;
   /** Platform that initiated the deployment */
   platform?: string;
+  /** seomcp.dev API key — agent uses this to call seo-mcp tools via api.seomcp.dev/mcp */
+  seomcpApiKey?: string;
 }
 
 export interface DeployResult {
@@ -112,6 +114,9 @@ function generateUserData(input: DeployInput): string {
   const tgTokenB64 = Buffer.from(input.telegramToken).toString("base64");
   const botNameB64 = Buffer.from(botName).toString("base64");
   const siteUrlB64 = Buffer.from(siteUrl).toString("base64");
+  const seomcpKeyB64 = input.seomcpApiKey
+    ? Buffer.from(input.seomcpApiKey).toString("base64")
+    : "";
 
   return `#!/bin/bash
 set -euo pipefail
@@ -149,6 +154,20 @@ for fpath in ['/root/workspace/SOUL.md', '/root/workspace/AGENTS.md']:
 " "$BOT_NAME" "$SITE_URL"
 unset BOT_NAME SITE_URL
 echo "[$(date -u)] SOUL.md + AGENTS.md customized"
+
+# Step 2.6: Write seomcp.dev API key for SEO tool access
+SEOMCP_KEY_B64='${seomcpKeyB64}'
+if [ -n "$SEOMCP_KEY_B64" ]; then
+  SEOMCP_KEY=$(echo "$SEOMCP_KEY_B64" | base64 -d)
+  mkdir -p /root/workspace/.config
+  printf '{"seomcp_api_key":"%s","seomcp_api_url":"https://api.seomcp.dev/mcp"}' "$SEOMCP_KEY" > /root/workspace/.config/seomcp.json
+  chmod 600 /root/workspace/.config/seomcp.json
+  unset SEOMCP_KEY
+  echo "[$(date -u)] seomcp.json written"
+else
+  echo "[$(date -u)] No seomcp API key provided, skipping"
+fi
+unset SEOMCP_KEY_B64
 
 # Step 3: Ensure user linger is enabled
 loginctl enable-linger root 2>/dev/null || true
