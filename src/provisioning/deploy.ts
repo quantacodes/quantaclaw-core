@@ -17,7 +17,36 @@ import {
   deleteServer,
   type HetznerServer,
 } from "./hetzner.js";
-import { safeLog } from "./security.js";
+import { safeLog, isValidKeyFormat } from "./security.js";
+
+// ─── Input Validation ────────────────────────────────────────────
+
+/** Telegram bot tokens: numeric_id:alphanumeric_secret */
+const TELEGRAM_TOKEN_RE = /^\d{8,15}:[A-Za-z0-9_-]{30,50}$/;
+
+/** Bot names: letters, numbers, spaces, dots, hyphens, underscores only */
+const BOT_NAME_RE = /^[a-zA-Z0-9 ._-]{1,64}$/;
+
+/** Site URLs: basic URL characters only */
+const SITE_URL_RE = /^[a-zA-Z0-9:/._%?&=-]{1,256}$/;
+
+function validateDeployInput(input: DeployInput): void {
+  if (!TELEGRAM_TOKEN_RE.test(input.telegramToken)) {
+    throw new Error("Invalid Telegram token format. Expected: <numeric_id>:<alphanumeric_secret>");
+  }
+
+  if (!isValidKeyFormat("anthropic", input.anthropicKey)) {
+    throw new Error("Invalid Anthropic key format. Expected: sk-ant-...");
+  }
+
+  if (input.botName && !BOT_NAME_RE.test(input.botName)) {
+    throw new Error("Invalid bot name. Use letters, numbers, spaces, dots, hyphens only (max 64 chars).");
+  }
+
+  if (input.siteUrl && !SITE_URL_RE.test(input.siteUrl)) {
+    throw new Error("Invalid site URL. Contains disallowed characters.");
+  }
+}
 
 // ─── Types ───────────────────────────────────────────────────────
 
@@ -47,6 +76,7 @@ export interface DeployResult {
 // ─── User-Data Generation ────────────────────────────────────────
 
 function generateUserData(input: DeployInput): string {
+  // Validation already happened in deployBot(), but belt-and-suspenders
   const botName = input.botName ?? "SEO Agent";
   const siteUrl = input.siteUrl ?? "";
 
@@ -67,9 +97,11 @@ function generateUserData(input: DeployInput): string {
     2,
   );
 
-  // Shell-safe escaping for sed patterns
-  const safeBotName = botName.replace(/[/&\\'"]/g, "\\$&");
-  const safeSiteUrl = siteUrl.replace(/[/&\\'"]/g, "\\$&");
+  // Encode values as base64 to completely avoid shell injection.
+  // Decoded inside the script — no interpolation into shell context.
+  const tgTokenB64 = Buffer.from(input.telegramToken).toString("base64");
+  const botNameB64 = Buffer.from(botName).toString("base64");
+  const siteUrlB64 = Buffer.from(siteUrl).toString("base64");
 
   return `#!/bin/bash
 set -euo pipefail
@@ -83,17 +115,32 @@ AUTH_EOF
 chmod 600 /root/.openclaw/agents/main/agent/auth-profiles.json
 echo "[$(date -u)] auth-profiles.json written"
 
-# Step 2: Write .env (Telegram bot token)
-printf '%s\\n' 'TELEGRAM_BOT_TOKEN=${input.telegramToken}' > /root/.openclaw/.env
+# Step 2: Write .env (Telegram bot token) — decoded from base64, no shell interpolation
+TG_TOKEN=$(echo '${tgTokenB64}' | base64 -d)
+printf 'TELEGRAM_BOT_TOKEN=%s\\n' "$TG_TOKEN" > /root/.openclaw/.env
 chmod 600 /root/.openclaw/.env
+unset TG_TOKEN
 echo "[$(date -u)] .env written"
 
 # Step 2.5: Customize SOUL.md and AGENTS.md with bot name and site URL
-sed -i 's/{{BOT_NAME}}/${safeBotName}/g' /root/workspace/SOUL.md 2>/dev/null || true
-sed -i 's|{{SITE_URL}}|${safeSiteUrl}|g' /root/workspace/AGENTS.md 2>/dev/null || true
-sed -i 's/{{BOT_NAME}}/${safeBotName}/g' /root/workspace/AGENTS.md 2>/dev/null || true
-sed -i 's/{{PLAN}}/starter/g' /root/workspace/AGENTS.md 2>/dev/null || true
-echo "[$(date -u)] SOUL.md + AGENTS.md customized (bot_name=${botName}, site=${siteUrl})"
+# Values decoded from base64 — safe against injection
+BOT_NAME=$(echo '${botNameB64}' | base64 -d)
+SITE_URL=$(echo '${siteUrlB64}' | base64 -d)
+
+# Use python3 for template replacement (no sed injection risk)
+python3 -c "
+import sys, pathlib
+for fpath in ['/root/workspace/SOUL.md', '/root/workspace/AGENTS.md']:
+    p = pathlib.Path(fpath)
+    if p.exists():
+        txt = p.read_text()
+        txt = txt.replace('{{BOT_NAME}}', sys.argv[1])
+        txt = txt.replace('{{SITE_URL}}', sys.argv[2])
+        txt = txt.replace('{{PLAN}}', 'starter')
+        p.write_text(txt)
+" "$BOT_NAME" "$SITE_URL"
+unset BOT_NAME SITE_URL
+echo "[$(date -u)] SOUL.md + AGENTS.md customized"
 
 # Step 3: Ensure user linger is enabled
 loginctl enable-linger root 2>/dev/null || true
@@ -129,7 +176,11 @@ fi
 rm -f /var/lib/cloud/instance/user-data.txt 2>/dev/null || true
 rm -f /var/lib/cloud/instance/scripts/part-001 2>/dev/null || true
 rm -f /var/lib/cloud/instances/*/user-data.txt 2>/dev/null || true
-echo "[$(date -u)] user-data cache cleaned"
+rm -f /run/cloud-init/.instance-id 2>/dev/null || true
+
+# Block metadata API to prevent secret re-read
+iptables -A OUTPUT -d 169.254.169.254 -j DROP 2>/dev/null || true
+echo "[$(date -u)] user-data cache cleaned + metadata API blocked"
 
 echo "=== OpenClaw deploy finished at $(date -u) ==="
 `;
@@ -140,6 +191,9 @@ echo "=== OpenClaw deploy finished at $(date -u) ==="
 export async function deployBot(input: DeployInput): Promise<DeployResult> {
   const botName = input.botName ?? "SEO Agent";
   const siteUrl = input.siteUrl ?? "";
+
+  // Validate all inputs before touching Hetzner
+  validateDeployInput(input);
 
   safeLog.info(`Deploying bot '${input.name}' (${botName}) for site: ${siteUrl || "(none)"}`);
 
@@ -156,24 +210,35 @@ export async function deployBot(input: DeployInput): Promise<DeployResult> {
   const userData = generateUserData(input);
   safeLog.info(`User-data generated (${userData.length} bytes)`);
 
-  // Create server
-  const { server } = await createServer({
-    name: input.name,
-    userData,
-  });
+  // Create server — with cleanup on post-creation failure
+  let server: HetznerServer | undefined;
+  try {
+    const result = await createServer({
+      name: input.name,
+      userData,
+    });
+    server = result.server;
 
-  const ip = server.public_net.ipv4.ip;
-  safeLog.info(`Server created: ID=${server.id}, IP=${ip}, status=${server.status}`);
+    const ip = server.public_net.ipv4.ip;
+    safeLog.info(`Server created: ID=${server.id}, IP=${ip}, status=${server.status}`);
 
-  return {
-    serverId: server.id,
-    serverIp: ip,
-    serverName: server.name,
-    status: server.status,
-    botName,
-    siteUrl,
-    createdAt: server.created,
-  };
+    return {
+      serverId: server.id,
+      serverIp: ip,
+      serverName: server.name,
+      status: server.status,
+      botName,
+      siteUrl,
+      createdAt: server.created,
+    };
+  } catch (err) {
+    // Clean up orphaned server if creation succeeded but something else failed
+    if (server) {
+      safeLog.error(`Cleaning up orphaned server ${server.id} after post-creation failure`);
+      await deleteServer(server.id).catch(() => {});
+    }
+    throw err;
+  }
 }
 
 // ─── Verify (called separately, optionally) ─────────────────────

@@ -31,7 +31,7 @@ import {
 import { provisionCustomer } from "../provisioning/provision.js";
 import { deprovisionCustomer } from "../provisioning/deprovision.js";
 import { updateAuditCronSchedule } from "../provisioning/cron.js";
-import { redactApiKeys } from "../provisioning/security.js";
+import { redactApiKeys, safeLog } from "../provisioning/security.js";
 import { deployBot, destroyBot, verifyBotTelegram } from "../provisioning/deploy.js";
 import { findServerByName, getServer, listServers } from "../provisioning/hetzner.js";
 import { apiKeyAuth } from "./middleware/auth.js";
@@ -505,8 +505,8 @@ api.get("/deploy/:serverId/verify", async (c) => {
       server_ip: server.public_net.ipv4.ip,
     };
 
-    // If caller provides telegram_token as query param, verify bot
-    const tgToken = c.req.query("telegram_token");
+    // If caller provides telegram token via header (not query param — avoids log leaks)
+    const tgToken = c.req.header("X-Telegram-Token");
     if (tgToken) {
       const botCheck = await verifyBotTelegram(tgToken);
       result.bot_ok = botCheck.ok;
@@ -581,9 +581,4 @@ if (import.meta.main) {
   console.log(`✅ Server running at http://localhost:${port}`);
 }
 
-// Re-export safeLog for use in webhooks
-const safeLog = {
-  info: (...args: unknown[]) => console.log("[INFO]", ...args),
-  warn: (...args: unknown[]) => console.warn("[WARN]", ...args),
-  error: (...args: unknown[]) => console.error("[ERROR]", ...args),
-};
+// safeLog imported from security.ts — auto-redacts API keys
