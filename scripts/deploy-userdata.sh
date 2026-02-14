@@ -6,8 +6,8 @@
 # starts the gateway. Minimal attack surface, minimal boot-time work.
 #
 # Usage:
-#   ./deploy-userdata.sh <server_name> <telegram_token> [anthropic_key]
-#   ./deploy-userdata.sh --dry-run <server_name> <telegram_token> [anthropic_key]
+#   ./deploy-userdata.sh <server_name> <telegram_token> [anthropic_key] [bot_name] [site_url]
+#   ./deploy-userdata.sh --dry-run <server_name> <telegram_token> [anthropic_key] [bot_name] [site_url]
 #
 # Golden snapshot includes:
 #   - Ubuntu 24.04 + Node 22 + OpenClaw
@@ -38,9 +38,11 @@ if [[ "${1:-}" == "--dry-run" ]]; then
 fi
 
 # === Parameters ===
-SERVER_NAME="${1:?Usage: $0 [--dry-run] <server_name> <telegram_token> [anthropic_key]}"
-TELEGRAM_TOKEN="${2:?Usage: $0 [--dry-run] <server_name> <telegram_token> [anthropic_key]}"
+SERVER_NAME="${1:?Usage: $0 [--dry-run] <server_name> <telegram_token> [anthropic_key] [bot_name] [site_url]}"
+TELEGRAM_TOKEN="${2:?Usage: $0 [--dry-run] <server_name> <telegram_token> [anthropic_key] [bot_name] [site_url]}"
 ANTHROPIC_KEY="${3:-${ANTHROPIC_API_KEY:-}}"
+BOT_NAME="${4:-SEO Agent}"
+SITE_URL="${5:-}"
 
 [[ -z "$ANTHROPIC_KEY" ]] && { echo -e "${RED}ERROR: No Anthropic API key. Pass as arg3 or set ANTHROPIC_API_KEY${NC}"; exit 1; }
 
@@ -99,6 +101,8 @@ import json, sys
 
 anthropic_key = sys.argv[1]
 telegram_token = sys.argv[2]
+bot_name = sys.argv[3]
+site_url = sys.argv[4]
 
 auth_profiles = json.dumps({
     'version': 1,
@@ -130,6 +134,13 @@ echo \"[\$(date -u)] auth-profiles.json written\"
 printf '%s\\n' 'TELEGRAM_BOT_TOKEN=''' + telegram_token + '''' > /root/.openclaw/.env
 chmod 600 /root/.openclaw/.env
 echo \"[\$(date -u)] .env written\"
+
+# Step 2.5: Customize SOUL.md and AGENTS.md with bot name and site URL
+sed -i 's/{{BOT_NAME}}/''' + bot_name.replace("'", "'\\''") + '''/g' /root/workspace/SOUL.md 2>/dev/null || true
+sed -i 's|{{SITE_URL}}|''' + site_url.replace("'", "'\\''") + '''|g' /root/workspace/AGENTS.md 2>/dev/null || true
+sed -i 's/{{BOT_NAME}}/''' + bot_name.replace("'", "'\\''") + '''/g' /root/workspace/AGENTS.md 2>/dev/null || true
+sed -i 's/{{PLAN}}/starter/g' /root/workspace/AGENTS.md 2>/dev/null || true
+echo \"[\$(date -u)] SOUL.md + AGENTS.md customized (bot_name=''' + bot_name + ''', site=''' + site_url + ''')\"
 
 # Step 3: Ensure user linger is enabled (for systemd --user services as root)
 loginctl enable-linger root 2>/dev/null || true
@@ -171,7 +182,7 @@ echo \"=== OpenClaw deploy finished at \$(date -u) ===\"
 '''
 
 print(script)
-" "$ANTHROPIC_KEY" "$TELEGRAM_TOKEN")
+" "$ANTHROPIC_KEY" "$TELEGRAM_TOKEN" "$BOT_NAME" "$SITE_URL")
 
 # === Dry run: print user-data and exit ===
 if [[ "$DRY_RUN" == "true" ]]; then

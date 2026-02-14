@@ -150,13 +150,25 @@ mkdir -p /root/.openclaw/agents/main/agent /root/workspace
 chmod 700 /root/.openclaw
 "
 
-scp -i "$SSH_KEY" -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o LogLevel=ERROR \
-  "$TMPDIR_BUILD/openclaw.json" "root@$SERVER_IP:/root/.openclaw/openclaw.json"
-
+SCP_OPTS="-i $SSH_KEY -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o LogLevel=ERROR"
+scp $SCP_OPTS "$TMPDIR_BUILD/openclaw.json" "root@$SERVER_IP:/root/.openclaw/openclaw.json"
 ssh $SSH_OPTS "root@$SERVER_IP" "chmod 600 /root/.openclaw/openclaw.json"
 
+# Copy SOUL.md and AGENTS.md templates into workspace
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEMPLATE_DIR="$SCRIPT_DIR/../templates"
+
+if [[ -f "$TEMPLATE_DIR/SOUL.md" ]]; then
+  scp $SCP_OPTS "$TEMPLATE_DIR/SOUL.md" "root@$SERVER_IP:/root/workspace/SOUL.md"
+  echo -e "  SOUL.md template copied"
+fi
+if [[ -f "$TEMPLATE_DIR/AGENTS.md" ]]; then
+  scp $SCP_OPTS "$TEMPLATE_DIR/AGENTS.md" "root@$SERVER_IP:/root/workspace/AGENTS.md"
+  echo -e "  AGENTS.md template copied"
+fi
+
 rm -rf "$TMPDIR_BUILD"
-echo -e "  Config written (no secrets)"
+echo -e "  Config + templates written (no secrets)"
 
 # === Step 6: Harden — disable apt-daily, enable linger, clean up ===
 echo -e "${CYAN}[6/7] Hardening snapshot...${NC}"
