@@ -567,10 +567,9 @@ app.route("/api", api);
 
 // ─── Export & Start ──────────────────────────────────────────────
 
-export default app;
 export { app };
 
-const port = parseInt(process.env["SEO_SAAS_PORT"] ?? "3000", 10);
+const port = parseInt(process.env["SEO_SAAS_PORT"] ?? "4100", 10);
 
 if (import.meta.main) {
   console.log(`🦐 SEO Agent SaaS API starting on port ${port}...`);
@@ -580,5 +579,3 @@ if (import.meta.main) {
   });
   console.log(`✅ Server running at http://localhost:${port}`);
 }
-
-// safeLog imported from security.ts — auto-redacts API keys

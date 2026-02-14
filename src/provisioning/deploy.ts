@@ -147,6 +147,8 @@ loginctl enable-linger root 2>/dev/null || true
 
 # Step 4: Start gateway
 echo "[$(date -u)] Starting gateway..."
+export HOME=/root
+export USER=root
 export XDG_RUNTIME_DIR=/run/user/0
 export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus
 openclaw gateway install 2>&1 || {
