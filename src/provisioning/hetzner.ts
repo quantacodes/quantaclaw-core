@@ -56,7 +56,6 @@ export interface CreateServerInput {
 
 export interface CreateServerResult {
   server: HetznerServer;
-  rootPassword: string | null;
 }
 
 // ─── API Methods ─────────────────────────────────────────────────
@@ -90,8 +89,9 @@ export async function createServer(
     );
   }
 
-  const data = (await res.json()) as { server: HetznerServer; root_password: string | null };
-  return { server: data.server, rootPassword: data.root_password };
+  const data = (await res.json()) as { server: HetznerServer; root_password: unknown };
+  // Intentionally discard root_password — we use SSH keys only
+  return { server: data.server };
 }
 
 /**

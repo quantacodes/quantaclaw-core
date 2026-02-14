@@ -32,8 +32,8 @@ import { provisionCustomer } from "../provisioning/provision.js";
 import { deprovisionCustomer } from "../provisioning/deprovision.js";
 import { updateAuditCronSchedule } from "../provisioning/cron.js";
 import { redactApiKeys, safeLog } from "../provisioning/security.js";
-import { deployBot, destroyBot, verifyBotTelegram } from "../provisioning/deploy.js";
-import { findServerByName, getServer, listServers } from "../provisioning/hetzner.js";
+import { deployBot, destroyBot } from "../provisioning/deploy.js";
+import { getServer, listServers } from "../provisioning/hetzner.js";
 import { apiKeyAuth } from "./middleware/auth.js";
 
 // ─── App Setup ───────────────────────────────────────────────────
@@ -196,8 +196,8 @@ async function verifyLsSignature(
   signature: string,
 ): Promise<boolean> {
   if (!LS_WEBHOOK_SECRET) {
-    console.warn("LS_WEBHOOK_SECRET not set — skipping signature verification");
-    return true; // Allow in dev
+    console.error("LS_WEBHOOK_SECRET not set — rejecting webhook");
+    return false;
   }
 
   const encoder = new TextEncoder();
@@ -497,24 +497,14 @@ api.get("/deploy/:serverId/verify", async (c) => {
       return c.json({ error: "Server not found" }, 404);
     }
 
-    // Check server status
-    const result: Record<string, unknown> = {
+    // Check server status only — no secrets needed from caller
+    return c.json({
       server_id: server.id,
       server_name: server.name,
       server_status: server.status,
       server_ip: server.public_net.ipv4.ip,
-    };
-
-    // If caller provides telegram token via header (not query param — avoids log leaks)
-    const tgToken = c.req.header("X-Telegram-Token");
-    if (tgToken) {
-      const botCheck = await verifyBotTelegram(tgToken);
-      result.bot_ok = botCheck.ok;
-      result.bot_username = botCheck.username;
-    }
-
-    result.ready = server.status === "running";
-    return c.json(result);
+      ready: server.status === "running",
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
     return c.json({ error: redactApiKeys(message) }, 500);
