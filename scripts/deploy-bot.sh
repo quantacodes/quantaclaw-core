@@ -4,7 +4,8 @@
 # Usage:
 #   ./deploy-bot.sh <server_name> <telegram_token> [anthropic_key]
 #
-# Benchmark: ~95-105s total (77s boot + 18-28s deploy)
+# Benchmark: ~90-100s total (77s boot + 13-23s deploy)
+# Snapshot v2: no gateway auto-start, clean slate config
 
 set -euo pipefail
 
@@ -19,7 +20,7 @@ ANTHROPIC_KEY="${3:-${ANTHROPIC_API_KEY:-}}"
 [[ -z "$ANTHROPIC_KEY" ]] && { echo -e "${RED}ERROR: No Anthropic API key. Pass as arg3 or set ANTHROPIC_API_KEY${NC}"; exit 1; }
 
 # === Config ===
-SNAPSHOT_ID="358098874"
+SNAPSHOT_ID="358196107"  # v2: no auto-start gateway
 SERVER_TYPE="cpx11"
 LOCATION="ash"
 SSH_KEY_ID="107057789"
@@ -137,40 +138,35 @@ EOAUTH
 chmod 600 /root/.openclaw/agents/main/agent/auth-profiles.json
 printf 'TELEGRAM_BOT_TOKEN=$TELEGRAM_TOKEN\n' > /root/.openclaw/.env
 chmod 600 /root/.openclaw/.env
+chmod 600 /root/.openclaw/openclaw.json
 echo DONE
 "
 
 log_step "all_config_written"
 
-# === Step 4: Restart Gateway (picks up new config) ===
-echo -e "${YELLOW}🚀 Restarting gateway...${NC}"
-# The snapshot may auto-start a gateway with unknown auth token.
-# `openclaw gateway restart` (CLI) would hang on WebSocket auth mismatch.
-# Solution: kill the old process, install systemd service, start fresh.
+# === Step 4: Install + Start Gateway (fresh — snapshot has no systemd service) ===
+echo -e "${YELLOW}🚀 Installing & starting gateway...${NC}"
+# v2 snapshot: no gateway running, no systemd service.
+# `openclaw gateway install` creates systemd service + enables + starts it.
+# Gateway needs ~10-15s after install to fully initialize (Telegram connect, etc.)
 ssh $SSH_OPTS "root@$SERVER_IP" "
-# Kill any existing gateway process (from snapshot boot)
-pkill -f 'openclaw.*gateway' 2>/dev/null || true
-sleep 2
-# Verify it's dead
-pkill -9 -f 'openclaw.*gateway' 2>/dev/null || true
-# Start fresh — this installs systemd service + starts gateway
-openclaw gateway start 2>&1
-echo STARTED
+openclaw gateway install 2>&1
+echo INSTALLED
 "
-log_step "gateway_started"
+log_step "gateway_installed"
 
-# === Step 5: Smart Telegram verification (poll 1s, max 15s) ===
-echo -e "${YELLOW}🔍 Verifying Telegram...${NC}"
+# === Step 5: Wait for Telegram (poll every 3s, max 30s) ===
+echo -e "${YELLOW}🔍 Waiting for Telegram...${NC}"
 TG_OK=false
-for attempt in $(seq 1 15); do
-  sleep 1
-  TG_LINE=$(ssh $SSH_OPTS "root@$SERVER_IP" "openclaw status 2>&1 | grep -i Telegram | head -1" 2>/dev/null || echo "")
-  if echo "$TG_LINE" | grep -qi "OK"; then
+for attempt in $(seq 1 10); do
+  sleep 3
+  TG_LINE=$(ssh $SSH_OPTS "root@$SERVER_IP" "openclaw status 2>&1 | grep -i 'Telegram.*OK'" 2>/dev/null || echo "")
+  if [[ -n "$TG_LINE" ]]; then
     log_step "telegram_connected ✅"
     TG_OK=true
     break
   fi
-  [[ $attempt -eq 15 ]] && log_step "telegram_timeout ⚠️"
+  [[ $attempt -eq 10 ]] && log_step "telegram_timeout ⚠️"
 done
 
 # === Summary ===
