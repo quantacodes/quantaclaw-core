@@ -6,13 +6,14 @@
  */
 
 const HETZNER_API = "https://api.hetzner.cloud/v1";
+const API_TIMEOUT_MS = 30_000;
 
 // ─── Config ──────────────────────────────────────────────────────
 
 const DEFAULTS = {
-  serverType: "cpx11",
-  location: "ash",
-  sshKeyId: 107057789,
+  serverType: process.env["HETZNER_SERVER_TYPE"] ?? "cpx11",
+  location: process.env["HETZNER_LOCATION"] ?? "ash",
+  sshKeyId: parseInt(process.env["HETZNER_SSH_KEY_ID"] ?? "107057789", 10),
   snapshotId: parseInt(process.env["HETZNER_SNAPSHOT_ID"] ?? "358244415", 10),
 } as const;
 
@@ -42,6 +43,7 @@ export interface HetznerServer {
   server_type: { name: string; description: string };
   datacenter: { name: string; location: { name: string; city: string } };
   image: { id: number; name: string } | null;
+  labels: Record<string, string>;
   created: string;
 }
 
@@ -52,6 +54,7 @@ export interface CreateServerInput {
   location?: string;
   snapshotId?: number;
   sshKeyId?: number;
+  labels?: Record<string, string>;
 }
 
 export interface CreateServerResult {
@@ -74,12 +77,17 @@ export async function createServer(
     ssh_keys: [input.sshKeyId ?? DEFAULTS.sshKeyId],
     start_after_create: true,
     user_data: input.userData,
+    labels: input.labels ?? {
+      "managed-by": "seo-agent-saas",
+      "bot-name": input.name,
+    },
   };
 
   const res = await fetch(`${HETZNER_API}/servers`, {
     method: "POST",
     headers: headers(),
     body: JSON.stringify(body),
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -100,6 +108,7 @@ export async function createServer(
 export async function getServer(serverId: number): Promise<HetznerServer | null> {
   const res = await fetch(`${HETZNER_API}/servers/${serverId}`, {
     headers: headers(),
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
 
   if (res.status === 404) return null;
@@ -117,6 +126,7 @@ export async function getServer(serverId: number): Promise<HetznerServer | null>
 export async function findServerByName(name: string): Promise<HetznerServer | null> {
   const res = await fetch(`${HETZNER_API}/servers?name=${encodeURIComponent(name)}`, {
     headers: headers(),
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -134,6 +144,7 @@ export async function deleteServer(serverId: number): Promise<void> {
   const res = await fetch(`${HETZNER_API}/servers/${serverId}`, {
     method: "DELETE",
     headers: headers(),
+    signal: AbortSignal.timeout(API_TIMEOUT_MS),
   });
 
   if (!res.ok && res.status !== 404) {
@@ -142,21 +153,49 @@ export async function deleteServer(serverId: number): Promise<void> {
 }
 
 /**
- * List all servers (optionally filtered by label selector).
+ * List all servers with pagination (handles >50 servers).
+ * Optionally filtered by label selector.
  */
 export async function listServers(
   labelSelector?: string,
 ): Promise<HetznerServer[]> {
-  let url = `${HETZNER_API}/servers?per_page=50`;
-  if (labelSelector) {
-    url += `&label_selector=${encodeURIComponent(labelSelector)}`;
+  const all: HetznerServer[] = [];
+  let page = 1;
+
+  while (true) {
+    let url = `${HETZNER_API}/servers?per_page=50&page=${page}`;
+    if (labelSelector) {
+      url += `&label_selector=${encodeURIComponent(labelSelector)}`;
+    }
+
+    const res = await fetch(url, {
+      headers: headers(),
+      signal: AbortSignal.timeout(API_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      throw new Error(`Hetzner list failed (${res.status})`);
+    }
+
+    const data = (await res.json()) as {
+      servers: HetznerServer[];
+      meta: { pagination: { next_page: number | null } };
+    };
+    all.push(...data.servers);
+
+    if (!data.meta.pagination.next_page) break;
+    page = data.meta.pagination.next_page;
   }
 
-  const res = await fetch(url, { headers: headers() });
-  if (!res.ok) {
-    throw new Error(`Hetzner list failed (${res.status})`);
-  }
+  return all;
+}
 
-  const data = (await res.json()) as { servers: HetznerServer[] };
-  return data.servers;
+/** Max servers allowed (safety cap to prevent runaway billing) */
+const MAX_SERVERS = parseInt(process.env["HETZNER_MAX_SERVERS"] ?? "50", 10);
+
+/**
+ * Check if we're at the server limit.
+ */
+export async function checkServerLimit(): Promise<{ ok: boolean; count: number; max: number }> {
+  const servers = await listServers("managed-by=seo-agent-saas");
+  return { ok: servers.length < MAX_SERVERS, count: servers.length, max: MAX_SERVERS };
 }

@@ -33,7 +33,7 @@ import { deprovisionCustomer } from "../provisioning/deprovision.js";
 import { updateAuditCronSchedule } from "../provisioning/cron.js";
 import { redactApiKeys, safeLog } from "../provisioning/security.js";
 import { deployBot, destroyBot } from "../provisioning/deploy.js";
-import { getServer, listServers } from "../provisioning/hetzner.js";
+import { getServer, listServers, checkServerLimit } from "../provisioning/hetzner.js";
 import { apiKeyAuth } from "./middleware/auth.js";
 
 // ─── App Setup ───────────────────────────────────────────────────
@@ -50,6 +50,18 @@ app.use(
 // Initialize database
 const db = getDb();
 initializeDb(db);
+
+// ─── Startup Validation ──────────────────────────────────────────
+// Fail fast if required env vars are missing (in production mode)
+
+if (import.meta.main) {
+  const required = ["HETZNER_API_TOKEN", "SEO_SAAS_API_KEY"];
+  const missing = required.filter((k) => !process.env[k]);
+  if (missing.length > 0) {
+    console.error(`FATAL: Missing required env vars: ${missing.join(", ")}`);
+    process.exit(1);
+  }
+}
 
 // ─── Health Check ────────────────────────────────────────────────
 
@@ -449,6 +461,15 @@ api.post("/deploy", async (c) => {
       return c.json(
         { error: "Invalid server name. Use lowercase letters, numbers, and hyphens (max 63 chars, must start with letter/number)." },
         400,
+      );
+    }
+
+    // Check server limit to prevent runaway billing
+    const limit = await checkServerLimit();
+    if (!limit.ok) {
+      return c.json(
+        { error: `Server limit reached (${limit.count}/${limit.max}). Contact support.` },
+        429,
       );
     }
 

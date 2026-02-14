@@ -97,8 +97,9 @@ function generateUserData(input: DeployInput): string {
     2,
   );
 
-  // Encode values as base64 to completely avoid shell injection.
+  // Encode ALL values as base64 to completely avoid shell injection.
   // Decoded inside the script — no interpolation into shell context.
+  const authProfilesB64 = Buffer.from(authProfiles).toString("base64");
   const tgTokenB64 = Buffer.from(input.telegramToken).toString("base64");
   const botNameB64 = Buffer.from(botName).toString("base64");
   const siteUrlB64 = Buffer.from(siteUrl).toString("base64");
@@ -108,10 +109,8 @@ set -euo pipefail
 exec > /var/log/openclaw-deploy.log 2>&1
 echo "=== OpenClaw credential injection started at $(date -u) ==="
 
-# Step 1: Write auth profiles (Anthropic API key)
-cat > /root/.openclaw/agents/main/agent/auth-profiles.json << 'AUTH_EOF'
-${authProfiles}
-AUTH_EOF
+# Step 1: Write auth profiles (Anthropic API key) — decoded from base64
+echo '${authProfilesB64}' | base64 -d > /root/.openclaw/agents/main/agent/auth-profiles.json
 chmod 600 /root/.openclaw/agents/main/agent/auth-profiles.json
 echo "[$(date -u)] auth-profiles.json written"
 
@@ -180,9 +179,18 @@ rm -f /var/lib/cloud/instance/scripts/part-001 2>/dev/null || true
 rm -f /var/lib/cloud/instances/*/user-data.txt 2>/dev/null || true
 rm -f /run/cloud-init/.instance-id 2>/dev/null || true
 
-# Block metadata API to prevent secret re-read
-iptables -A OUTPUT -d 169.254.169.254 -j DROP 2>/dev/null || true
-echo "[$(date -u)] user-data cache cleaned + metadata API blocked"
+# Block metadata API to prevent secret re-read (persistent across reboots)
+iptables -I OUTPUT -d 169.254.169.254 -j DROP 2>/dev/null || true
+netfilter-persistent save 2>/dev/null || true
+echo "[$(date -u)] metadata API blocked (persistent)"
+
+# Prevent cloud-init from re-running on reboot
+touch /etc/cloud/cloud-init.disabled
+echo "[$(date -u)] cloud-init disabled for future boots"
+
+# Step 7: Scrub deploy log of any potential secret fragments
+sed -i '/TELEGRAM_BOT_TOKEN\\|sk-ant-\\|base64 -d/d' /var/log/openclaw-deploy.log 2>/dev/null || true
+echo "[$(date -u)] deploy log scrubbed"
 
 echo "=== OpenClaw deploy finished at $(date -u) ==="
 `;

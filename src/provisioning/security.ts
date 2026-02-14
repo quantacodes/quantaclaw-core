@@ -38,9 +38,10 @@ export function isValidKeyFormat(
  * Matches all supported provider key formats.
  */
 const REDACT_PATTERNS = [
-  /sk-ant-[A-Za-z0-9_-]{20,}/g,  // Anthropic
-  /sk-[A-Za-z0-9_-]{20,}/g,       // OpenAI (must come after Anthropic check)
-  /AIza[A-Za-z0-9_-]{30,}/g,      // Google
+  /sk-ant-[A-Za-z0-9_-]{20,}/g,           // Anthropic
+  /sk-[A-Za-z0-9_-]{20,}/g,                // OpenAI (must come after Anthropic check)
+  /AIza[A-Za-z0-9_-]{30,}/g,               // Google
+  /\b\d{8,15}:[A-Za-z0-9_-]{30,50}\b/g,   // Telegram bot tokens
 ];
 
 /**
