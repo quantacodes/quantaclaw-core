@@ -90,51 +90,37 @@ Customer → seomcp.dev dashboard (Clerk auth)
 
 ---
 
-## Phase 4: Dashboard UI ⬜ NEXT
+## Phase 4: Dashboard UI ✅ COMPLETE
 
-*Estimated: 2 days*
+*Completed: Feb 14, 2026*
 
-### 4.1 Agent List Page
-- [ ] `/dashboard/agents` — list all user's agents with status badges
-- [ ] Status colors: provisioning (yellow), active (green), suspended (orange), cancelled (grey)
-- [ ] "New Agent" button → provision flow
-- [ ] Quick actions: view, deprovision
+| # | Task | Status | Review |
+|---|------|--------|--------|
+| 1 | Agent list page with status badges | ✅ | ✅ Barnacle |
+| 2 | 4-step deploy wizard (site URL → BotFather → creds → deploy) | ✅ | ✅ Barnacle |
+| 3 | Google creds upload (drag & drop, validate, discovered properties) | ✅ | ✅ Barnacle |
+| 4 | Agent detail view with health/usage/status | ✅ | ✅ Barnacle |
 
-### 4.2 Agent Detail Page
-- [ ] `/dashboard/agents/:id` — full agent detail view
-- [ ] Health score chart (from audit history)
-- [ ] Recent activity / audit results
-- [ ] API key info (prefix only, revoke button)
-- [ ] Server status (Hetzner)
-- [ ] Usage metrics
-
-### 4.3 Agent Deploy Flow
-- [ ] Step 1: Enter site URL
-- [ ] Step 2: Create Telegram bot (BotFather guide with deep links)
-- [ ] Step 3: Enter Telegram token + Anthropic key
-- [ ] Step 4: Deploy (shows progress, polls verify endpoint)
-- [ ] Step 5: Success — link to bot
-
-### 4.4 Google Creds UI
-- [ ] Upload service account JSON (drag & drop)
-- [ ] Validate button (tests against GSC)
-- [ ] Show discovered properties
-- [ ] Delete/replace credential
+**Dashboard:** `src/dashboard/app.html` (2297 lines)
 
 ---
 
-## Phase 5: Golden Snapshot v5 ⬜
+## Phase 5: Golden Snapshot v5 ✅ COMPLETE
 
-*Estimated: 2 hours*
+*Completed: Feb 14, 2026*
 
-- [ ] Create Hetzner server from v4 snapshot
-- [ ] Install/update templates: SOUL.md, AGENTS.md, TOOLS.md, HEARTBEAT.md
-- [ ] Install seo-tools skill at `/root/workspace/skills/seo-tools/`
-- [ ] Install OpenClaw config template
-- [ ] Create data directories (`/root/workspace/data/reports/`)
-- [ ] Snapshot → v5
-- [ ] Update `SNAPSHOT_ID` in deploy.ts
-- [ ] Delete v4 snapshot
+| # | Task | Status |
+|---|------|--------|
+| 1 | Create Hetzner server from v4 snapshot | ✅ |
+| 2 | Install/update all templates (SOUL, AGENTS, TOOLS, HEARTBEAT) | ✅ |
+| 3 | Install seo-tools skill at `/root/workspace/skills/seo-tools/` | ✅ |
+| 4 | Install OpenClaw config template | ✅ |
+| 5 | Create data directories | ✅ |
+| 6 | Snapshot → v5 (ID: `358309854`) | ✅ |
+| 7 | Update `SNAPSHOT_ID` in deploy.ts (commit `9993ba2`) | ✅ |
+| 8 | Delete builder server + v4 snapshot | ✅ |
+
+**Snapshot:** `seo-agent-gold-v5` — Ubuntu 24.04 + Node 22 + OpenClaw 2026.2.13 + all templates
 
 ---
 
@@ -176,16 +162,17 @@ Customer → seomcp.dev dashboard (Clerk auth)
 
 ---
 
-## Phase 8: Legal + Compliance ⬜
+## Phase 8: Legal + Compliance ✅ COMPLETE
 
-*Estimated: 4 hours*
+*Completed: Feb 14, 2026*
 
-- [ ] Privacy Policy (12 sections, using MissionControlHQ template)
-- [ ] Terms of Service (16 sections, with SEO-specific clauses)
-- [ ] Refund Policy (14-day money-back)
-- [ ] Add to website footer
-- [ ] Signup flow acceptance checkbox
+| # | Task | Status |
+|---|------|--------|
+| 1 | Privacy Policy (12 sections) | ✅ |
+| 2 | Terms of Service (16 sections, SEO-specific) | ✅ |
+| 3 | Refund Policy (14-day money-back) | ✅ |
 
+**Location:** `src/legal/` (seomcp.dev repo)
 **Reference:** `research/missioncontrolhq-legal-analysis.md`
 
 ---
