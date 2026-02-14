@@ -59,8 +59,14 @@ initializeDb(db);
 // Fail fast if required env vars are missing (in production mode)
 
 if (import.meta.main) {
-  const required = ["HETZNER_API_TOKEN", "SEO_SAAS_API_KEY"];
+  const required = ["HETZNER_API_TOKEN"];
   const missing = required.filter((k) => !process.env[k]);
+  
+  const hasApiKey = process.env["SEO_SAAS_API_KEY"] || process.env["SEO_SAAS_API_KEYS"];
+  if (!hasApiKey) {
+    missing.push("SEO_SAAS_API_KEY or SEO_SAAS_API_KEYS");
+  }
+  
   if (missing.length > 0) {
     console.error(`FATAL: Missing required env vars: ${missing.join(", ")}`);
     process.exit(1);
@@ -93,6 +99,7 @@ api.post("/provision", async (c) => {
       site_url: string;
       email?: string;
       plan?: string;
+      platform?: string;
     }>();
 
     if (!body.telegram_chat_id || !body.site_url) {
@@ -107,6 +114,7 @@ api.post("/provision", async (c) => {
       siteUrl: body.site_url,
       email: body.email,
       plan: body.plan as Plan | undefined,
+      platform: body.platform,
     });
 
     return c.json(
@@ -151,10 +159,12 @@ api.post("/deprovision", async (c) => {
 api.get("/customers", (c) => {
   const status = c.req.query("status") as string | undefined;
   const plan = c.req.query("plan") as string | undefined;
+  const platform = c.req.query("platform") as string | undefined;
 
   const customers = listCustomers(db, {
     status: status as any,
     plan: plan as Plan | undefined,
+    platform: platform,
   });
 
   return c.json({ customers, total: customers.length });
@@ -234,12 +244,23 @@ async function verifyLsSignature(
 }
 
 /** Plan mapping from LS variant names */
-const LS_PLAN_MAP: Record<string, Plan> = {
-  "SEO Agent Starter": "starter",
-  "SEO Agent Pro": "pro",
-  "SEO Agent Agency": "agency",
-  "SEO Agent Founding": "founding",
-};
+const LS_PLAN_MAP: Record<string, Plan> = (() => {
+  const raw = process.env["LS_PLAN_MAPPING"];
+  if (raw) {
+    try {
+      return JSON.parse(raw);
+    } catch {
+      /* fall through */
+    }
+  }
+  // Default fallback for backward compatibility
+  return {
+    "SEO Agent Starter": "starter",
+    "SEO Agent Pro": "pro",
+    "SEO Agent Agency": "agency",
+    "SEO Agent Founding": "founding",
+  };
+})();
 
 app.post("/webhooks/lemonsqueezy", async (c) => {
   try {
@@ -451,6 +472,7 @@ api.post("/deploy", async (c) => {
       anthropic_key: string;
       bot_name?: string;
       site_url?: string;
+      platform?: string;
     }>();
 
     if (!body.name || !body.telegram_token || !body.anthropic_key) {
@@ -483,6 +505,7 @@ api.post("/deploy", async (c) => {
       anthropicKey: body.anthropic_key,
       botName: body.bot_name,
       siteUrl: body.site_url,
+      platform: body.platform,
     });
 
     return c.json(

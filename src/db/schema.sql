@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS customers (
   status TEXT NOT NULL DEFAULT 'pending',   -- pending/provisioning/active/suspended/cancelled
   node_id TEXT DEFAULT 'primary',           -- for multi-node (Phase 3)
   audit_cron_id TEXT,                       -- OpenClaw cron job ID
+  platform TEXT DEFAULT 'unknown',          -- seomcp.dev/mcp/dashboard/api
 
   -- Lemon Squeezy billing
   ls_customer_id TEXT,                      -- LS customer ID
@@ -69,6 +70,7 @@ CREATE TABLE IF NOT EXISTS provisioning_log (
   customer_id TEXT NOT NULL,
   action TEXT NOT NULL,           -- provision/deprovision/suspend/resume/upgrade
   details TEXT,                   -- JSON blob with context
+  platform TEXT DEFAULT 'unknown',
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
@@ -91,7 +93,8 @@ CREATE TABLE IF NOT EXISTS deployments (
   updated_at TEXT NOT NULL DEFAULT (datetime('now')),
   timeout_at TEXT NOT NULL,         -- when to auto-cleanup (created_at + 5 min)
   bot_name TEXT,
-  site_url TEXT
+  site_url TEXT,
+  platform TEXT DEFAULT 'unknown'
 );
 CREATE INDEX IF NOT EXISTS idx_deployments_state ON deployments(state);
 CREATE INDEX IF NOT EXISTS idx_deployments_server ON deployments(server_id);

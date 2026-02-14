@@ -27,6 +27,7 @@ export interface Customer {
   status: CustomerStatus;
   node_id: string;
   audit_cron_id: string | null;
+  platform: string;
   ls_customer_id: string | null;
   ls_subscription_id: string | null;
   gsc_property: string | null;
@@ -68,6 +69,7 @@ export interface ProvisioningEvent {
   customer_id: string;
   action: string;
   details: string | null;
+  platform: string;
   created_at: string;
 }
 
@@ -79,6 +81,7 @@ export interface CreateCustomerInput {
   email?: string;
   plan?: Plan;
   status?: CustomerStatus;
+  platform?: string;
 }
 
 export interface UpdateCustomerInput {
@@ -87,6 +90,7 @@ export interface UpdateCustomerInput {
   plan?: Plan;
   status?: CustomerStatus;
   audit_cron_id?: string | null;
+  platform?: string;
   ls_customer_id?: string | null;
   ls_subscription_id?: string | null;
   gsc_property?: string | null;
@@ -103,8 +107,8 @@ export function createCustomer(
   input: CreateCustomerInput,
 ): Customer {
   const stmt = db.prepare(`
-    INSERT INTO customers (id, telegram_chat_id, agent_id, site_url, email, plan, status)
-    VALUES ($id, $telegram_chat_id, $agent_id, $site_url, $email, $plan, $status)
+    INSERT INTO customers (id, telegram_chat_id, agent_id, site_url, email, plan, status, platform)
+    VALUES ($id, $telegram_chat_id, $agent_id, $site_url, $email, $plan, $status, $platform)
   `);
 
   stmt.run({
@@ -115,6 +119,7 @@ export function createCustomer(
     $email: input.email ?? null,
     $plan: input.plan ?? "starter",
     $status: input.status ?? "pending",
+    $platform: input.platform ?? "unknown",
   });
 
   const customer = getCustomerById(db, input.id);
@@ -202,7 +207,7 @@ export function deleteCustomer(db: Database, id: string): boolean {
 
 export function listCustomers(
   db: Database,
-  filters?: { status?: CustomerStatus; plan?: Plan },
+  filters?: { status?: CustomerStatus; plan?: Plan; platform?: string },
 ): Customer[] {
   let sql = "SELECT * FROM customers";
   const conditions: string[] = [];
@@ -215,6 +220,10 @@ export function listCustomers(
   if (filters?.plan) {
     conditions.push("plan = ?");
     params.push(filters.plan);
+  }
+  if (filters?.platform) {
+    conditions.push("platform = ?");
+    params.push(filters.platform);
   }
 
   if (conditions.length > 0) {
@@ -359,13 +368,14 @@ export function logProvisioningEvent(
   customerId: string,
   action: string,
   details?: Record<string, unknown>,
+  platform?: string,
 ): void {
   const stmt = db.prepare(`
-    INSERT INTO provisioning_log (customer_id, action, details)
-    VALUES (?, ?, ?)
+    INSERT INTO provisioning_log (customer_id, action, details, platform)
+    VALUES (?, ?, ?, ?)
   `);
 
-  stmt.run(customerId, action, details ? JSON.stringify(details) : null);
+  stmt.run(customerId, action, details ? JSON.stringify(details) : null, platform ?? "unknown");
 }
 
 export function getProvisioningLog(
@@ -406,6 +416,7 @@ export interface Deployment {
   timeout_at: string;
   bot_name: string | null;
   site_url: string | null;
+  platform: string;
 }
 
 export interface CreateDeploymentInput {
@@ -416,6 +427,7 @@ export interface CreateDeploymentInput {
   timeoutAt: string;
   botName?: string;
   siteUrl?: string;
+  platform?: string;
 }
 
 export function insertDeployment(
@@ -423,8 +435,8 @@ export function insertDeployment(
   input: CreateDeploymentInput,
 ): Deployment {
   const stmt = db.prepare(`
-    INSERT INTO deployments (id, server_id, server_name, state, timeout_at, bot_name, site_url)
-    VALUES ($id, $server_id, $server_name, $state, $timeout_at, $bot_name, $site_url)
+    INSERT INTO deployments (id, server_id, server_name, state, timeout_at, bot_name, site_url, platform)
+    VALUES ($id, $server_id, $server_name, $state, $timeout_at, $bot_name, $site_url, $platform)
   `);
 
   stmt.run({
@@ -435,6 +447,7 @@ export function insertDeployment(
     $timeout_at: input.timeoutAt,
     $bot_name: input.botName ?? null,
     $site_url: input.siteUrl ?? null,
+    $platform: input.platform ?? "unknown",
   });
 
   const deployment = getDeploymentById(db, input.id);

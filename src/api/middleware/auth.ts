@@ -9,6 +9,20 @@ import type { Context, Next } from "hono";
 import { timingSafeEqual } from "crypto";
 
 /**
+ * Get API keys from environment variables.
+ * Supports both single key (SEO_SAAS_API_KEY) and multiple keys (SEO_SAAS_API_KEYS).
+ */
+function getApiKeys(): string[] {
+  const plural = process.env["SEO_SAAS_API_KEYS"];
+  if (plural) return plural.split(",").map(k => k.trim()).filter(Boolean);
+  
+  const singular = process.env["SEO_SAAS_API_KEY"];
+  if (singular) return [singular];
+  
+  return [];
+}
+
+/**
  * API key authentication middleware.
  * Expects: Authorization: Bearer <api-key>
  *
@@ -16,12 +30,13 @@ import { timingSafeEqual } from "crypto";
  * - No default fallback key — refuses all requests if env var unset
  * - Constant-time comparison to prevent timing attacks
  * - Strict Bearer scheme parsing
+ * - Supports multiple API keys via SEO_SAAS_API_KEYS (comma-separated)
  */
 export async function apiKeyAuth(c: Context, next: Next) {
-  const apiKey = process.env["SEO_SAAS_API_KEY"];
+  const apiKeys = getApiKeys();
 
-  if (!apiKey) {
-    console.error("FATAL: SEO_SAAS_API_KEY not set. Refusing all requests.");
+  if (apiKeys.length === 0) {
+    console.error("FATAL: SEO_SAAS_API_KEY or SEO_SAAS_API_KEYS not set. Refusing all requests.");
     return c.json({ error: "Server misconfigured" }, 503);
   }
 
@@ -36,12 +51,20 @@ export async function apiKeyAuth(c: Context, next: Next) {
     return c.json({ error: "Invalid Authorization format. Expected: Bearer <token>" }, 401);
   }
 
-  // Constant-time comparison to prevent timing attacks
+  // Constant-time comparison against each API key
   const encoder = new TextEncoder();
-  const a = encoder.encode(token);
-  const b = encoder.encode(apiKey);
+  const tokenBytes = encoder.encode(token);
+  
+  let validKey = false;
+  for (const apiKey of apiKeys) {
+    const keyBytes = encoder.encode(apiKey);
+    if (tokenBytes.length === keyBytes.length && timingSafeEqual(tokenBytes, keyBytes)) {
+      validKey = true;
+      break;
+    }
+  }
 
-  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+  if (!validKey) {
     return c.json({ error: "Invalid API key" }, 403);
   }
 

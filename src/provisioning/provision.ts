@@ -97,6 +97,7 @@ export interface ProvisionInput {
   siteUrl: string;
   email?: string;
   plan?: Plan;
+  platform?: string;
 }
 
 export interface ProvisionResult {
@@ -184,6 +185,7 @@ export async function provisionCustomer(
       email: input.email,
       plan: plan as Plan,
       status: "active",
+      platform: input.platform,
     });
 
     // Update with cron job ID and provisioned timestamp
@@ -199,7 +201,7 @@ export async function provisionCustomer(
       agent_id: agentId,
       workspace: workspacePath,
       cron_id: cronJobId,
-    });
+    }, input.platform);
 
     safeLog.info(`✅ Provisioning complete: customer=${customerId}, agent=${agentId}`);
 

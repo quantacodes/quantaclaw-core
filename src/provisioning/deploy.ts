@@ -67,6 +67,8 @@ export interface DeployInput {
   botName?: string;
   /** Site URL the agent monitors */
   siteUrl?: string;
+  /** Platform that initiated the deployment */
+  platform?: string;
 }
 
 export interface DeployResult {
@@ -266,6 +268,7 @@ export async function deployBot(input: DeployInput): Promise<DeployResult> {
         timeoutAt,
         botName,
         siteUrl,
+        platform: input.platform,
       });
     } catch (dbErr) {
       safeLog.error(`[deploy:${deployId}] Failed to record deployment in DB: ${dbErr}`);
