@@ -44,10 +44,7 @@ echo ""
 
 # === Step 1: Create build server from Ubuntu 24.04 ===
 echo -e "${CYAN}[1/7] Creating build server...${NC}"
-SERVER_JSON=$(curl -sf -X POST "https://api.hetzner.cloud/v1/servers" \
-  -H "Authorization: Bearer $HETZNER_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d "$(python3 -c "
+PAYLOAD=$(python3 -c "
 import json, sys
 print(json.dumps({
     'name': sys.argv[1],
@@ -57,7 +54,12 @@ print(json.dumps({
     'ssh_keys': [int(sys.argv[4])],
     'start_after_create': True
 }))
-" "$BUILD_SERVER_NAME" "$SERVER_TYPE" "$LOCATION" "$SSH_KEY_ID")")
+" "$BUILD_SERVER_NAME" "$SERVER_TYPE" "$LOCATION" "$SSH_KEY_ID")
+
+SERVER_JSON=$(curl -sf -X POST "https://api.hetzner.cloud/v1/servers" \
+  -H "Authorization: Bearer $HETZNER_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d "$PAYLOAD")
 
 SERVER_ID=$(echo "$SERVER_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['server']['id'])")
 SERVER_IP=$(echo "$SERVER_JSON" | python3 -c "import json,sys; print(json.load(sys.stdin)['server']['public_net']['ipv4']['ip'])")
