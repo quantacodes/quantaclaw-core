@@ -115,7 +115,12 @@ print(json.dumps({
       'streamMode': 'partial'
     }
   },
-  'plugins': {'entries': {'telegram': {'enabled': True}}}
+  'plugins': {'entries': {'telegram': {'enabled': True}}},
+  'gateway': {
+    'port': 18789,
+    'mode': 'local',
+    'bind': 'loopback'
+  }
 }, indent=2))
 ")
 
