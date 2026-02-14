@@ -64,6 +64,7 @@ export interface DeployInput {
 }
 
 export interface DeployResult {
+  deployId: string;
   serverId: number;
   serverIp: string;
   serverName: string;
@@ -156,22 +157,36 @@ openclaw gateway install 2>&1 || {
 }
 echo "[$(date -u)] Gateway command complete"
 
-# Step 5: Verify gateway is running
-sleep 5
-if systemctl --user is-active openclaw-gateway >/dev/null 2>&1; then
+# Step 5: Verify gateway is running (poll with 1s intervals, max 15s)
+GATEWAY_OK=false
+for i in $(seq 1 15); do
+  if systemctl --user is-active openclaw-gateway >/dev/null 2>&1; then
+    GATEWAY_OK=true
+    break
+  fi
+  if pgrep -f "openclaw.*gateway" >/dev/null 2>&1; then
+    GATEWAY_OK=true
+    break
+  fi
+  sleep 1
+done
+
+if [ "$GATEWAY_OK" = true ]; then
   echo "[$(date -u)] Gateway is RUNNING"
   echo "DEPLOY_SUCCESS" > /var/log/openclaw-deploy.status
 else
-  echo "[$(date -u)] Gateway may not be running via systemctl, checking process..."
-  if pgrep -f "openclaw.*gateway" >/dev/null 2>&1; then
-    echo "[$(date -u)] Gateway process found"
-    echo "DEPLOY_SUCCESS" > /var/log/openclaw-deploy.status
-  else
-    echo "[$(date -u)] GATEWAY NOT RUNNING"
-    journalctl --user -u openclaw-gateway --no-pager -n 30 2>&1 || true
-    echo "DEPLOY_FAILED" > /var/log/openclaw-deploy.status
-  fi
+  echo "[$(date -u)] GATEWAY NOT RUNNING after 15s"
+  journalctl --user -u openclaw-gateway --no-pager -n 30 2>&1 || true
+  echo "DEPLOY_FAILED" > /var/log/openclaw-deploy.status
 fi
+
+# Step 5.5: Install gateway watchdog (auto-restart if crashed)
+cat > /etc/cron.d/openclaw-watchdog << 'WATCHDOG_EOF'
+# Check every 5 minutes, restart gateway if not running
+*/5 * * * * root export HOME=/root XDG_RUNTIME_DIR=/run/user/0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus; systemctl --user -M root@ is-active openclaw-gateway >/dev/null 2>&1 || systemctl --user -M root@ restart openclaw-gateway
+WATCHDOG_EOF
+chmod 644 /etc/cron.d/openclaw-watchdog
+echo "[$(date -u)] gateway watchdog cron installed"
 
 # Step 6: Clean up user-data from metadata cache (contains secrets)
 rm -f /var/lib/cloud/instance/user-data.txt 2>/dev/null || true
@@ -205,7 +220,8 @@ export async function deployBot(input: DeployInput): Promise<DeployResult> {
   // Validate all inputs before touching Hetzner
   validateDeployInput(input);
 
-  safeLog.info(`Deploying bot '${input.name}' (${botName}) for site: ${siteUrl || "(none)"}`);
+  const deployId = crypto.randomUUID().slice(0, 8);
+  safeLog.info(`[deploy:${deployId}] Deploying bot '${input.name}' (${botName}) for site: ${siteUrl || "(none)"}`);
 
   // Check for name collision
   const existing = await findServerByName(input.name);
@@ -218,7 +234,7 @@ export async function deployBot(input: DeployInput): Promise<DeployResult> {
 
   // Generate user-data script
   const userData = generateUserData(input);
-  safeLog.info(`User-data generated (${userData.length} bytes)`);
+  safeLog.info(`[deploy:${deployId}] User-data generated (${userData.length} bytes)`);
 
   // Create server — with cleanup on post-creation failure
   let server: HetznerServer | undefined;
@@ -230,9 +246,10 @@ export async function deployBot(input: DeployInput): Promise<DeployResult> {
     server = result.server;
 
     const ip = server.public_net.ipv4.ip;
-    safeLog.info(`Server created: ID=${server.id}, IP=${ip}, status=${server.status}`);
+    safeLog.info(`[deploy:${deployId}] Server created: ID=${server.id}, IP=${ip}, status=${server.status}`);
 
     return {
+      deployId,
       serverId: server.id,
       serverIp: ip,
       serverName: server.name,
@@ -244,7 +261,7 @@ export async function deployBot(input: DeployInput): Promise<DeployResult> {
   } catch (err) {
     // Clean up orphaned server if creation succeeded but something else failed
     if (server) {
-      safeLog.error(`Cleaning up orphaned server ${server.id} after post-creation failure`);
+      safeLog.error(`[deploy:${deployId}] Cleaning up orphaned server ${server.id} after post-creation failure`);
       await deleteServer(server.id).catch(() => {});
     }
     throw err;

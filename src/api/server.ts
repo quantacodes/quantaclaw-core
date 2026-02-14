@@ -484,18 +484,20 @@ api.post("/deploy", async (c) => {
     return c.json(
       {
         success: true,
+        deploy_id: result.deployId,
         server_id: result.serverId,
         server_ip: result.serverIp,
         server_name: result.serverName,
-        status: result.status,
+        status: "provisioning",
         bot_name: result.botName,
         site_url: result.siteUrl,
         created_at: result.createdAt,
+        estimated_ready_seconds: 90,
         message: `Server '${result.serverName}' created. Bot will be live in ~90s after cloud-init completes.`,
-        verify_url: `/api/deploy/${result.serverId}/verify`,
+        poll_url: `/api/deploy/${result.serverId}/verify`,
         destroy_url: `/api/deploy/${result.serverId}`,
       },
-      201,
+      202, // Accepted — bot not live yet, caller should poll
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
