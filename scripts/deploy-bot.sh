@@ -279,5 +279,5 @@ steps = {}
 for e in '''$(printf '%s\n' "${STEPS[@]}")'''.strip().split('\n'):
     name, t = e.rsplit('|', 1)
     steps[name.split(' ')[0]] = int(t)
-print(json.dumps({'server_id':$SERVER_ID,'ip':'$SERVER_IP','total_s':$TOTAL_S,'baseline':$BASELINE,'improvement_s':max(0,$IMPROVEMENT),'steps':steps,'bot_live':$( [[ "$BOT_LIVE" == "true" ]] && echo "true" || echo "false" )}))
+print(json.dumps({'server_id':$SERVER_ID,'ip':'$SERVER_IP','total_s':$TOTAL_S,'baseline':$BASELINE,'improvement_s':max(0,$IMPROVEMENT),'steps':steps,'bot_live':$( [[ "$BOT_LIVE" == "true" ]] && echo "True" || echo "False" )}))
 "
