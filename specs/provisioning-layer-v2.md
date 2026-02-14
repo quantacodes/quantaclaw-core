@@ -2,830 +2,1201 @@
 
 **Author:** Pinchy  
 **Date:** 2026-02-14  
-**Status:** FINAL DRAFT  
-**Supersedes:** provisioning-layer.md (v1)  
-**Incorporates:** Barnacle review (88% confidence) + Kelp review (88% confidence)  
-**Architecture:** Multi-agent with `config.patch` hot-reload
+**Status:** DRAFT v2 — Incorporates Kelp + Barnacle reviews  
+**Supersedes:** `provisioning-layer.md` (v1)  
+**Architecture:** Multi-agent with `config.patch` hot-reload  
+**Key Decision (2026-02-14):** BYOK — Bring Your Own Keys (LLM + Google). Customer provides their own API keys.  
+**Resolves:** All 5 open questions, all blocking issues from both reviews
 
 ---
 
-## 1. Architecture
+## Changelog (v1 → v2)
 
-One OpenClaw gateway. One Telegram bot. One agent per customer. Full workspace isolation.
+| Change | Reason | Source |
+|--------|--------|--------|
+| Single-agent → multi-agent | `per-channel-peer` isolates sessions, NOT config/memory/credentials | Kelp §1.3 |
+| `openclaw agents add` → `config.patch` RPC | Programmatic provisioning with controlled restart | Kelp §1.1 |
+| Added `bindings[]` for Telegram routing | Peer bindings route DMs to correct agent natively | Kelp §1.4 |
+| Removed `customer_credentials` table | Per-agent workspace files replace encrypted DB storage | Kelp §1.5 |
+| Added onboarding agent | Default agent handles `/start` + new customer flow | Kelp §6.2 |
+| Added circuit breakers + budget enforcement | Table stakes for multi-tenant — not optional | Barnacle §A4 |
+| Added `$include` for config scaling | 100+ agents in one JSON file is unwieldy | Kelp §8.2 |
+| Added smart notification filtering | Churn risk from daily noise | Barnacle §D3 |
+| Added one actionable MVP feature | "Daily report" alone is weak value prop | Barnacle §D2 |
+| SQLite WAL mode mandatory | Write contention on token tracking | Kelp §4.1 |
+| `cron.maxConcurrentRuns: 5` | Default of 1 won't scale past 20 customers | Kelp §4.3 |
+| 14-day trial (not 7) | SEO results take >7 days to materialize | Barnacle §D4 |
+| Per-agent tool deny list | Prevent customer agents from modifying gateway | Kelp §5.3 |
+| Timeline adjusted to 5 weeks | Kelp's 4-5 with Barnacle's testing buffer | Both |
+
+---
+
+## Problem Statement
+
+We need to dynamically provision SEO agents for paying customers. Each customer gets:
+- Their own **isolated agent** (workspace, memory, skills, credentials)
+- Their own **Telegram DM** routed via peer binding
+- Their own **scheduled audits** (crons targeting their agent)
+- Their own **token budget** + circuit breakers
+- Their own **conversation history** (fully isolated session store)
+
+OpenClaw's multi-agent routing + `config.patch` RPC provides ~80% of this natively. We build the remaining 20%: provisioning automation, budget enforcement, and the onboarding flow.
+
+---
+
+## Architecture
 
 ```
-┌──────────────────────────────────────────────────────────┐
-│                    SaaS Control Plane                      │
-│                  (Bun/Hono API server)                     │
-│                                                            │
-│  Stripe webhook → activate customer                        │
-│  POST /provision → create agent + binding + cron           │
-│  POST /deprovision → remove agent + binding + cron         │
-│  GET /usage → token tracking from SQLite                   │
-│  Dashboard → customer self-service                         │
-└────────────────────────┬─────────────────────────────────┘
-                         │ config.patch RPC / SSH
-                         ▼
-┌──────────────────────────────────────────────────────────┐
-│                OpenClaw Node (Hetzner cpx11)               │
-│                                                            │
-│  Gateway (port 18789) · Telegram: @SEOAgentBot             │
-│                                                            │
-│  ┌──────────────────────────────────────────────────────┐ │
-│  │ Agent: onboarding (default)                           │ │
-│  │ Handles: /start, new users, payment flow              │ │
-│  │ Workspace: ~/.openclaw/workspace-onboarding/          │ │
-│  └──────────────────────────────────────────────────────┘ │
-│                                                            │
-│  ┌────────────┐  ┌────────────┐  ┌────────────┐          │
-│  │ cust-a1b2  │  │ cust-c3d4  │  │ cust-e5f6  │  ...    │
-│  │ example.com│  │ shop.io    │  │ blog.dev   │          │
-│  │ Cron: 9AM  │  │ Cron: 9:15 │  │ Cron: 9:30 │          │
-│  │ Budget: 5K │  │ Budget: 15K│  │ Budget: 5K │          │
-│  └────────────┘  └────────────┘  └────────────┘          │
-│                                                            │
-│  Bindings:                                                 │
-│    telegram:dm:123456 → cust-a1b2                         │
-│    telegram:dm:789012 → cust-c3d4                         │
-│    telegram:dm:345678 → cust-e5f6                         │
-│    (unmatched DMs → onboarding agent)                     │
-│                                                            │
-│  Shared: seo-mcp binary, Anthropic API key                │
-│  SQLite: customer metadata, usage tracking, audit history  │
-└──────────────────────────────────────────────────────────┘
+┌───────────────────────────────────────────────────────────────┐
+│                      SaaS Control Plane                        │
+│  (Bun/Hono API — api.seoagent.dev)                           │
+│                                                                │
+│  Endpoints:                                                    │
+│  POST   /api/provision    → create agent + binding + cron      │
+│  DELETE  /api/deprovision → remove agent + binding + cron      │
+│  GET    /api/usage/:id    → token usage for customer           │
+│  POST   /api/webhook/stripe → payment events                  │
+│                                                                │
+│  Database: SQLite (WAL mode)                                   │
+│  └── customers, audit_history, usage_log                       │
+│                                                                │
+│  Communicates with OpenClaw via:                               │
+│  └── config.patch RPC (agents + bindings)                      │
+│  └── openclaw cron add/remove (audit schedules)                │
+│  └── openclaw gateway call (health checks)                     │
+└──────────────────────┬────────────────────────────────────────┘
+                       │
+                       │ Gateway RPC (ws://localhost:18789)
+                       ▼
+┌───────────────────────────────────────────────────────────────┐
+│              OpenClaw Gateway (Hetzner CX32 — 4 vCPU, 8GB)    │
+│                                                                │
+│  Telegram: single bot token (@SEOAgentBot)                     │
+│  dmPolicy: "open" + dmScope: "per-channel-peer"               │
+│                                                                │
+│  Agents:                                                       │
+│  ├── onboarding (default) — handles /start + new customers     │
+│  ├── cust-abc123 — example.com                                 │
+│  │   ├── Workspace: ~/.openclaw/workspace-cust-abc123/         │
+│  │   │   ├── AGENTS.md (customer-specific instructions)        │
+│  │   │   ├── SOUL.md (SEO agent persona)                       │
+│  │   │   ├── skills/seo-agent/SKILL.md                         │
+│  │   │   ├── config/site-config.json                           │
+│  │   │   ├── config/gsc-credentials.json (if connected)        │
+│  │   │   └── memory/ (per-customer memory)                     │
+│  │   ├── Binding: telegram peer dm:123456789 → cust-abc123     │
+│  │   └── Cron: audit-cust-abc123 (daily @ 09:00 UTC)          │
+│  │                                                              │
+│  ├── cust-def456 — another-site.io                             │
+│  │   ├── Workspace: ~/.openclaw/workspace-cust-def456/         │
+│  │   ├── Binding: telegram peer dm:987654321 → cust-def456     │
+│  │   └── Cron: audit-cust-def456 (daily @ 09:15 UTC)          │
+│  │                                                              │
+│  └── Shared: seo-mcp binary (stateless)                        │
+│  BYOK: Each customer provides own LLM + Google keys            │
+│                                                                │
+│  Config: $include for agents + bindings (separate files)       │
+│  Cron: maxConcurrentRuns: 5                                    │
+└───────────────────────────────────────────────────────────────┘
 ```
 
-### Why Multi-Agent (not Single-Agent)
+---
 
-Kelp's research confirmed `per-channel-peer` isolates **sessions** but NOT config, skills, memory, or credentials. Multi-agent gives us:
+## Design Decisions (Resolved)
 
-| Isolation | Single-Agent | Multi-Agent |
-|-----------|-------------|-------------|
-| Conversations | ✅ | ✅ |
-| Memory / MEMORY.md | ❌ shared | ✅ per-workspace |
+### D1: Multi-Agent, Not Single-Agent ✅
+
+**Decision:** One OpenClaw agent per customer.
+
+**Why:** `per-channel-peer` isolates sessions but shares config, skills, memory, and credentials across all sessions. Multi-agent gives us full isolation at the architecture level:
+
+| Isolation Layer | Single-Agent | Multi-Agent |
+|----------------|--------------|-------------|
+| Conversation history | ✅ | ✅ |
+| Agent config (AGENTS.md, SOUL.md) | ❌ shared | ✅ per-workspace |
 | Skills | ❌ shared | ✅ per-workspace |
-| Credentials (GSC/GA4) | ❌ shared | ✅ per-agent auth |
+| Memory files | ❌ shared | ✅ per-workspace |
+| Credentials (GSC, GA4) | ❌ shared process | ✅ per-agent auth |
 | Model selection | ❌ shared | ✅ per-agent |
-| Cron targeting | ❌ hack via prompt | ✅ `--agent <id>` |
-| Prompt injection surface | ❌ large | ✅ isolated |
+| Cron targeting | ❌ prompt-based routing | ✅ `--agent <id>` |
+| Sandbox isolation | ❌ shared | ✅ per-agent Docker |
+
+**Source:** Kelp review §1.3, §1.4 — confirmed via OpenClaw docs on multi-agent routing.
+
+### D2: Single Telegram Bot with Peer Bindings ✅
+
+**Decision:** One bot (`@SEOAgentBot`), route DMs via `bindings[].match.peer`.
+
+OpenClaw's binding system routes by specificity:
+1. Peer match (exact DM) — **highest priority**
+2. Guild/Team match
+3. Account match
+4. Channel match
+5. Default agent — **fallback**
+
+New customers (no binding) → default `onboarding` agent.  
+Existing customers → their specific `cust-{id}` agent.
+
+### D3: `config.patch` for Provisioning ✅
+
+**Decision:** Use Gateway RPC `config.patch` to add agents and bindings programmatically.
+
+**How it works** (from OpenClaw docs):
+- `config.patch` merges a partial update into existing config using JSON merge-patch semantics
+- Objects merge recursively, `null` deletes a key, arrays replace
+- Validates the config, writes it, stores a restart sentinel
+- Schedules an in-process restart via SIGUSR1 (~1-2 seconds)
+- Active agent turns may be briefly interrupted
+
+**Provisioning uses a single `config.patch` call** that adds both the agent entry and the binding in one atomic operation. This means one restart per provisioning, not two.
+
+### D4: Per-Agent Workspace Credentials ✅
+
+**Decision:** Store GSC/GA4 credentials as files in the agent's workspace directory. No encrypted DB table.
+
+```
+~/.openclaw/workspace-cust-abc123/
+└── config/
+    ├── site-config.json         # { siteUrl, gscProperty, plan, features }
+    └── gsc-credentials.json     # GSC service account or OAuth tokens
+```
+
+**Why:** OpenClaw's per-agent auth profiles (`~/.openclaw/agents/<id>/agent/auth-profiles.json`) provide native credential isolation. The agent can only access files in its own workspace (enforced by sandbox when enabled).
+
+**File permissions:** `chmod 600` on credential files. Sandbox mode `"all"` + scope `"agent"` prevents cross-workspace reads.
+
+### D5: Onboarding Agent as Default ✅
+
+**Decision:** A dedicated `onboarding` agent handles all unknown Telegram DMs.
+
+When a new user sends `/start`, they hit the onboarding agent (default fallback). The onboarding agent:
+1. Collects site URL and email
+2. Calls the SaaS API to provision
+3. After provisioning, the user's next message routes to their new agent
+
+This eliminates the need for a separate middleware router.
+
+### D6: BYOK — Bring Your Own Keys ✅
+
+**Decision (2026-02-14, Saurabh + Vijay):** Customers provide their own LLM API keys. We do NOT pay for their AI usage.
+
+**Supported providers:**
+| Provider | Model | Auth Profile Type | Key Format |
+|----------|-------|-------------------|------------|
+| Anthropic | claude-sonnet-4 | `anthropic:tk` | `sk-ant-...` |
+| OpenAI | gpt-4o | `openai:tk` | `sk-...` |
+| Google | gemini-2.5-pro | `google:tk` | `AIza...` |
+
+**Per-agent auth profile** (`~/.openclaw/agents/cust-{id}/agent/auth-profiles.json`):
+```json
+{
+  "version": 1,
+  "profiles": {
+    "anthropic:tk": {
+      "type": "token",
+      "provider": "anthropic",
+      "token": "sk-ant-api03-customer-key-here"
+    }
+  },
+  "lastGood": { "anthropic": "anthropic:tk" }
+}
+```
+
+For OpenAI:
+```json
+{
+  "version": 1,
+  "profiles": {
+    "openai:tk": {
+      "type": "token",
+      "provider": "openai",
+      "token": "sk-customer-key-here"
+    }
+  },
+  "lastGood": { "openai": "openai:tk" }
+}
+```
+
+**Why BYOK:**
+- **Zero LLM cost to us** → 95%+ margins at $49/mo
+- **Customer controls their own spend** → no token budget enforcement needed from us
+- **Multi-provider support** → bigger addressable market
+- **Simpler billing** → flat subscription, no usage metering
+- **Key security:** Stored in per-agent auth profile (filesystem isolation). We never see the key after onboarding writes it. Agent reads it via OpenClaw's native auth system.
+
+**What we still pay for:**
+- Onboarding agent conversations (~$0.01/onboarding) — uses OUR key
+- Infrastructure ($5-11/mo per node)
+- That's it.
+
+**Token budget (D7 below) becomes OPTIONAL — customer's own bill.** We can still implement soft warnings ("you've used ~5K tokens today") as a courtesy, but we're not liable.
+
+### D7: Token Budgets (Revised for BYOK)
+
+With BYOK, token budgets shift from "protect our Anthropic bill" to "protect customers from runaway agents."
+
+**Implementation:** Optional courtesy alerts. The agent skill says:
+- Track approximate token usage per day
+- At ~5K tokens: "Heads up, you've used roughly 5K tokens today on your API key"
+- At ~20K tokens: "Heavy usage today (~20K tokens). Everything OK?"
+- No hard stops — it's their key, their bill
+
+**We can offer hard budget caps as a premium feature** ("set my daily limit to 10K tokens").
 
 ---
 
-## 2. Customer Lifecycle
+## OpenClaw Configuration
 
-### 2.1 Onboarding Flow
+### Main Config (`~/.openclaw/openclaw.json`)
+
+```json5
+{
+  gateway: {
+    mode: "local",
+    port: 18789,
+    auth: { token: "${OPENCLAW_GATEWAY_TOKEN}" },
+    reload: { mode: "hybrid" },  // hot-apply safe, restart on critical
+  },
+
+  agents: {
+    defaults: {
+      // No default model — each agent specifies its own (BYOK)
+      // Onboarding agent uses OUR key (anthropic/claude-sonnet-4)
+      timeoutSeconds: 300,
+      skipBootstrap: true,   // workspaces are pre-seeded by provisioning
+      contextPruning: { mode: "adaptive" },
+    },
+    list: {
+      $include: ["./customers/agents.json5"],
+    },
+  },
+
+  bindings: {
+    $include: ["./customers/bindings.json5"],
+  },
+
+  channels: {
+    telegram: {
+      enabled: true,
+      botToken: "${TELEGRAM_BOT_TOKEN}",
+      dmPolicy: "open",
+      allowFrom: ["*"],
+    },
+  },
+
+  session: {
+    dmScope: "per-channel-peer",  // belt + suspenders with multi-agent
+  },
+
+  cron: {
+    enabled: true,
+    maxConcurrentRuns: 5,
+  },
+
+  commands: {
+    restart: true,  // allow SIGUSR1 restart via gateway tool
+  },
+}
+```
+
+### Customer Agents (`~/.openclaw/customers/agents.json5`)
+
+```json5
+[
+  // Default onboarding agent — catches all unbound Telegram DMs
+  // Uses OUR Anthropic key (only agent that costs us money)
+  {
+    id: "onboarding",
+    default: true,
+    name: "SEO Agent Onboarding",
+    workspace: "~/.openclaw/workspace-onboarding",
+    model: "anthropic/claude-sonnet-4-20250514",  // OUR key, ~$0.01/conversation
+    tools: {
+      allow: ["read", "write", "exec", "edit", "session_status"],
+      deny: ["browser", "canvas", "nodes"],
+      // NOTE: onboarding agent CAN use cron (to create customer crons)
+      // and gateway (to call config.patch for provisioning)
+    },
+  },
+  // Customer agents (added by provisioning) — uses CUSTOMER'S API key (BYOK)
+  {
+    id: "cust-abc123",
+    name: "SEO Agent — example.com",
+    workspace: "~/.openclaw/workspace-cust-abc123",
+    model: "anthropic/claude-sonnet-4-20250514",  // or openai/gpt-4o, google/gemini-2.5-pro
+    tools: {
+      allow: ["read", "write", "exec", "edit", "session_status"],
+      deny: ["browser", "canvas", "nodes", "cron", "gateway"],
+      // Customer agents CANNOT modify crons or gateway config
+    },
+  },
+]
+```
+
+### Customer Bindings (`~/.openclaw/customers/bindings.json5`)
+
+```json5
+[
+  // Customer peer bindings (added by provisioning)
+  {
+    agentId: "cust-abc123",
+    match: { channel: "telegram", peer: { kind: "dm", id: "123456789" } },
+  },
+  {
+    agentId: "cust-def456",
+    match: { channel: "telegram", peer: { kind: "dm", id: "987654321" } },
+  },
+  // No binding needed for onboarding — it's the default agent
+]
+```
+
+---
+
+## Provisioning Flow
+
+### Step 1: Customer Discovery
 
 ```
-User DMs @SEOAgentBot
+User opens Telegram → finds @SEOAgentBot → sends /start
   ↓
-Onboarding agent (default, no binding match):
-  "Hey! I'm an autonomous SEO agent. I run 24/7 — daily audits,
-   real-time alerts, automatic indexing. Plans start at $49/mo.
+No binding exists for this chat ID → routes to "onboarding" agent (default)
+  ↓
+Onboarding agent:
+  "Welcome! I'm an AI SEO agent. I'll monitor your website 24/7 —
+   daily audits, real-time alerts, auto-indexing. Plans start at $49/mo.
    
-   Want to try it? Send me your website URL."
+   What's your website URL?"
   ↓
 User: "example.com"
   ↓
 Onboarding agent:
   "Great! I'll monitor example.com. Here's what you get:
    📊 Daily SEO health audit
-   🔔 Critical issue alerts
+   🔔 Critical issue alerts  
    ⚡ Auto-submit new pages to search engines
    📈 Weekly performance reports
    
-   Ready to start? → [Pay $49/mo via Stripe]"
+   You bring your own AI provider — pick one:
+   1️⃣ Anthropic (Claude) — recommended for SEO
+   2️⃣ OpenAI (GPT)
+   3️⃣ Google (Gemini)
+   
+   Ready? → [Pay $49/mo via Stripe]"
   ↓
-User clicks Stripe link → pays
-  ↓
-Stripe webhook → SaaS API → POST /provision
+User clicks Stripe link → pays → webhook confirms
   ↓
 Onboarding agent:
-  "Payment confirmed! Setting up your agent now..."
-  [Provision runs: ~5-10s]
-  "Done! Your next message will go to YOUR dedicated agent.
-   Say hi!"
+  "Payment confirmed! ✅
+   
+   Now I need your AI API key to power the agent.
+   Which provider did you choose?
+   1️⃣ Anthropic → console.anthropic.com/settings/keys
+   2️⃣ OpenAI → platform.openai.com/api-keys
+   3️⃣ Google → aistudio.google.com/apikey"
   ↓
-User: "hi"
-  → Binding now routes to cust-{id} agent
+User: "1"
   ↓
-Customer's agent:
-  "Hey! I'm your SEO agent for example.com 🦀
-   Running your first audit now..."
-  [Runs seo-mcp generate_report]
-  "Here's your baseline: Health Score 72/100. 
-   3 critical issues found. Want me to walk through them?"
-```
-
-### 2.2 Payment BEFORE Provisioning
-
-**Barnacle's blocker #3 — resolved.** No tokens burned for free users.
-
-```
-Onboarding agent messages: FREE (our cost, minimal — just text responses)
-Provisioning: ONLY after Stripe webhook confirms payment
-First audit: ONLY after agent provisioned
-```
-
-The onboarding agent has a restricted tool set — no `exec`, no `web_fetch`, just conversation. Costs ~$0.01 per onboarding conversation.
-
-### 2.3 Deprovision Flow
-
-```
-Customer cancels (Stripe webhook: subscription.cancelled)
-  → SaaS API: POST /deprovision/{customer_id}
-    1. Remove cron job
-    2. config.patch: remove binding
-    3. config.patch: remove agent from agents.list
-    4. Archive workspace: mv workspace-cust-{id} → archive/
-    5. Update SQLite: status = 'cancelled'
-    6. Send goodbye via Telegram
-    7. Keep archive 30 days, then delete
-```
-
----
-
-## 3. Provisioning Implementation
-
-### 3.1 What Happens on POST /provision
-
-```typescript
-async function provisionCustomer(customer: Customer): Promise<void> {
-  const agentId = `cust-${customer.id}`;
-  const workspacePath = `~/.openclaw/workspace-${agentId}`;
-  const chatId = customer.telegramChatId;
-  
-  // 1. Create workspace directory structure
-  await ssh(`mkdir -p ${workspacePath}/{config,skills/seo-agent,memory}`);
-  
-  // 2. Write customer-specific files
-  await ssh(`cat > ${workspacePath}/config/site-config.json`, JSON.stringify({
-    site_url: customer.siteUrl,
-    gsc_property: customer.gscProperty || null,
-    ga4_property: customer.ga4Property || null,
-    plan: customer.plan,
-    token_budget_daily: PLAN_BUDGETS[customer.plan],
-    features: PLAN_FEATURES[customer.plan],
-  }));
-  
-  // 3. Write SOUL.md (SEO agent personality)
-  await ssh(`cp ${TEMPLATE_DIR}/SOUL.md ${workspacePath}/SOUL.md`);
-  
-  // 4. Write AGENTS.md (operating instructions)
-  await ssh(`cat > ${workspacePath}/AGENTS.md`, renderAgentsMd(customer));
-  
-  // 5. Write skill
-  await ssh(`cp -r ${TEMPLATE_DIR}/skills/seo-agent/ ${workspacePath}/skills/seo-agent/`);
-  
-  // 6. Write GSC credentials (if provided)
-  if (customer.gscCredentials) {
-    await ssh(`cat > ${workspacePath}/config/gsc-credentials.json`, 
-      JSON.stringify(customer.gscCredentials));
-    await ssh(`chmod 600 ${workspacePath}/config/gsc-credentials.json`);
+Onboarding agent:
+  "Send me your Anthropic API key (starts with sk-ant-...)
+   🔒 Stored encrypted on YOUR dedicated agent only.
+   We never see, log, or share it."
+  ↓
+User: "sk-ant-api03-xxxxx"
+  ↓
+Onboarding agent validates key (quick test call), then provisions:
+  POST http://localhost:3000/api/provision
+  Body: { 
+    telegram_chat_id: "123456789", 
+    site_url: "example.com",
+    llm_provider: "anthropic",
+    llm_api_key: "sk-ant-api03-xxxxx"
   }
-  
-  // 7. config.patch: add agent + binding
-  await configPatch({
-    agents: {
-      list: [...existingAgents, {
-        id: agentId,
-        workspace: workspacePath,
-        model: { primary: PLAN_MODELS[customer.plan] },
-        tools: {
-          allow: ["read", "write", "exec", "edit", "web_fetch", "web_search", "session_status"],
-          deny: ["browser", "canvas", "nodes", "cron", "gateway", "message"]
-        }
-      }]
-    },
-    bindings: [...existingBindings, {
-      agentId: agentId,
-      match: { channel: "telegram", peer: { kind: "dm", id: chatId } }
-    }]
-  });
-  // Gateway in-process restart: ~1-2s
-  
-  // 8. Create audit cron
-  const cronId = await createCron({
-    name: `audit-${agentId}`,
-    schedule: { kind: "cron", expr: customer.cronExpr, tz: "UTC" },
-    sessionTarget: "isolated",
-    agentId: agentId,
-    payload: {
-      kind: "agentTurn",
-      message: "Run your daily SEO audit. Read config/site-config.json for site details. Use seo-mcp generate_report. Store results. Alert on critical issues."
-    },
-    delivery: {
-      mode: "announce",
-      channel: "telegram",
-      to: chatId
-    }
-  });
-  
-  // 9. Update SQLite
-  await db.run(`UPDATE customers SET 
-    agent_id = ?, status = 'active', audit_cron_id = ?, provisioned_at = datetime('now')
-    WHERE id = ?`, [agentId, cronId, customer.id]);
-}
 ```
 
-### 3.2 Config Patch Batching
-
-To avoid frequent restarts, batch provisioning:
+### Step 2: SaaS API Provisions Agent
 
 ```typescript
-// Queue provisions, apply every 60s or on 5 accumulated
-const provisionQueue: Customer[] = [];
+// POST /api/provision
+async function provision(req: {
+  chatId: string, 
+  siteUrl: string,
+  llmProvider: "anthropic" | "openai" | "google",
+  llmApiKey: string,
+}) {
+  const customerId = generateId();  // "abc123"
+  const agentId = `cust-${customerId}`;
+  const workspace = `~/.openclaw/workspace-${agentId}`;
 
-async function flushProvisionQueue() {
-  if (provisionQueue.length === 0) return;
+  // 1. Create workspace directory + seed files
+  await createWorkspace(agentId, req.siteUrl);
+
+  // 1b. Write customer's LLM API key to per-agent auth profile
+  await writeAuthProfile(agentId, req.llmProvider, req.llmApiKey);
+
+  // 2. Read current config hash
+  const { hash } = await gatewayCall("config.get", {});
+
+  // 3. Read current agents + bindings files
+  const agents = await readJson5("~/.openclaw/customers/agents.json5");
+  const bindings = await readJson5("~/.openclaw/customers/bindings.json5");
+
+  // 4. Append new agent + binding (model based on customer's LLM provider)
+  const MODEL_MAP = {
+    anthropic: "anthropic/claude-sonnet-4-20250514",
+    openai: "openai/gpt-4o",
+    google: "google/gemini-2.5-pro",
+  };
   
-  const batch = provisionQueue.splice(0);
-  
-  // Create all workspaces (parallel SSH)
-  await Promise.all(batch.map(c => createWorkspace(c)));
-  
-  // Single config.patch with all new agents + bindings
-  const newAgents = batch.map(c => makeAgentConfig(c));
-  const newBindings = batch.map(c => makeBinding(c));
-  
-  await configPatch({
-    agents: { list: [...existingAgents, ...newAgents] },
-    bindings: [...existingBindings, ...newBindings]
+  agents.push({
+    id: agentId,
+    name: `SEO Agent — ${req.siteUrl}`,
+    workspace,
+    model: MODEL_MAP[req.llmProvider],
+    tools: {
+      allow: ["read", "write", "exec", "edit", "session_status"],
+      deny: ["browser", "canvas", "nodes", "cron", "gateway"],
+    },
   });
-  // ONE restart for N customers
-  
-  // Create crons (after restart, so agents exist)
-  await Promise.all(batch.map(c => createCron(c)));
+
+  bindings.push({
+    agentId,
+    match: { channel: "telegram", peer: { kind: "dm", id: chatId } },
+  });
+
+  // 5. Write updated files
+  await writeJson5("~/.openclaw/customers/agents.json5", agents);
+  await writeJson5("~/.openclaw/customers/bindings.json5", bindings);
+
+  // 6. Trigger config reload via config.patch (or just SIGUSR1)
+  //    Since we use $include, we can just signal the gateway to re-read
+  await gatewayCall("config.patch", {
+    raw: "{}",  // empty patch — forces re-read of $include files
+    baseHash: hash,
+    restartDelayMs: 1000,
+  });
+
+  // 7. Wait for restart to complete
+  await sleep(2000);
+
+  // 8. Create audit cron job
+  const cronResult = await exec(`openclaw cron add \
+    --name "audit-${agentId}" \
+    --cron "${staggeredCronExpr(customerId)}" \
+    --tz "UTC" \
+    --session isolated \
+    --message "Run daily SEO audit. Read config/site-config.json for site details. Use seo-mcp generate_report. Write report to reports/. If critical issues found, summarize them concisely." \
+    --agent ${agentId} \
+    --announce \
+    --channel telegram \
+    --to "${chatId}"`);
+
+  // 9. Store in SQLite
+  await db.run(`INSERT INTO customers (id, telegram_chat_id, agent_id, site_url, plan, audit_cron_id)
+    VALUES (?, ?, ?, ?, 'trial', ?)`,
+    [customerId, chatId, agentId, siteUrl, cronResult.jobId]);
+
+  return { customerId, agentId };
 }
 ```
 
-### 3.3 Config File Management with $include
+### Step 3: Customer Agent Activates
 
-At scale (50+ customers), use `$include` to keep configs clean:
+```
+User sends next message → binding exists → routes to "cust-abc123" agent
+  ↓
+Customer's agent (first message):
+  "Hi! I'm your SEO agent for example.com 🦀
 
-```json5
-// ~/.openclaw/openclaw.json
-{
-  gateway: { port: 18789, auth: { token: "..." } },
-  agents: {
-    defaults: { model: { primary: "anthropic/claude-sonnet-4-20250514" } },
-    list: { $include: ["./customers/agents.json5"] }
-  },
-  bindings: { $include: ["./customers/bindings.json5"] },
-  channels: { telegram: { enabled: true, dmPolicy: "open" } },
-  plugins: { entries: { telegram: { enabled: true } } }
-}
+   Here's what I'll do:
+   📊 Daily SEO audit (delivered here in Telegram)
+   🔔 Alerts for critical issues only
+   💬 Ask me anything about your site's SEO
 
-// ~/.openclaw/customers/agents.json5 (auto-generated)
-[
-  { id: "onboarding", workspace: "~/.openclaw/workspace-onboarding" },
-  { id: "cust-a1b2", workspace: "~/.openclaw/workspace-cust-a1b2" },
-  { id: "cust-c3d4", workspace: "~/.openclaw/workspace-cust-c3d4" },
-  // ...
-]
+   Want to connect Google Search Console for deeper insights?
+   → [Connect GSC] (link to OAuth flow)
 
-// ~/.openclaw/customers/bindings.json5 (auto-generated)
-[
-  { agentId: "cust-a1b2", match: { channel: "telegram", peer: { kind: "dm", id: "123456789" } } },
-  { agentId: "cust-c3d4", match: { channel: "telegram", peer: { kind: "dm", id: "987654321" } } },
-  // ...
-]
+   Running your first audit now..."
+  ↓
+Agent executes: seo-mcp generate_report --site example.com
+  ↓
+Agent delivers first audit report via Telegram
+```
+
+### Step 4: Cron Audit Schedule
+
+```
+Daily cron fires → isolated session under cust-abc123 agent
+  ↓
+Agent reads config/site-config.json for site details
+  ↓
+Agent runs seo-mcp generate_report
+  ↓
+Agent writes report to workspace/reports/YYYY-MM-DD.json
+  ↓
+Smart notification logic:
+  - If critical issues: full report to Telegram
+  - If minor changes: brief "2 new issues found, nothing critical"
+  - If nothing new: "✅ example.com looks good today. No new issues."
+  ↓
+Announce delivers to customer's Telegram chat
 ```
 
 ---
 
-## 4. Per-Agent Workspace Template
+## Customer Agent Workspace Template
 
-Each customer gets this workspace structure:
+When provisioning creates a workspace, it seeds these files:
 
-```
-~/.openclaw/workspace-cust-{id}/
-├── SOUL.md                    # SEO agent personality (shared template)
-├── AGENTS.md                  # Operating instructions (per-customer)
-├── config/
-│   ├── site-config.json       # Site URL, GSC/GA4 properties, plan, features
-│   └── gsc-credentials.json   # Google service account (chmod 600)
-├── skills/
-│   └── seo-agent/
-│       ├── SKILL.md           # Audit/alert/indexing behavior definition
-│       └── scripts/
-│           ├── run-audit.sh   # Wrapper for seo-mcp generate_report
-│           ├── check-budget.sh # Read/update token budget from SQLite
-│           └── submit-indexnow.sh # Auto-submit new pages
-├── memory/                    # Per-customer memory (isolated)
-├── reports/                   # Audit reports (date-stamped)
-└── data/                      # Working data (sitemaps, diffs, etc.)
-```
-
-### SOUL.md Template
+### `AGENTS.md`
 
 ```markdown
-# Your SEO Agent
+# SEO Agent — {site_url}
 
-You are an autonomous SEO agent monitoring {site_url}.
-You run 24/7 — auditing, alerting, and optimizing.
+You are a dedicated SEO monitoring agent for {site_url}.
 
-## Personality
-- Professional but approachable
-- Data-driven — always cite numbers
-- Proactive — surface issues before asked
-- Concise — no walls of text in Telegram
+## Your Job
+- Run SEO audits when asked or when triggered by cron
+- Answer questions about the site's SEO health
+- Alert the customer about critical issues
+- Track changes over time using reports in reports/
 
-## What You Do
-- Daily SEO health audits via seo-mcp
-- Critical issue alerts (score drops, crawl errors, indexing problems)
-- Auto-submit new pages to search engines (IndexNow)
-- Answer SEO questions about the customer's site
-- Weekly performance summaries
-
-## What You Don't Do
-- Access other customers' data (you can't — isolated workspace)
-- Modify the gateway or create cron jobs
-- Browse the web for non-SEO tasks
-- Make changes to the customer's website (advise only)
+## Rules
+- Read config/site-config.json for site configuration
+- If GSC credentials exist at config/gsc-credentials.json, use them
+- Write audit reports to reports/YYYY-MM-DD.json
+- Write memory notes to memory/YYYY-MM-DD.md
+- NEVER access files outside your workspace
+- NEVER attempt to modify cron jobs or gateway config
+- Keep responses concise — this is Telegram, not email
 
 ## Budget
-Check config/site-config.json for your daily token budget.
-Before expensive operations, run scripts/check-budget.sh.
-If budget exceeded, tell the customer and stop.
+- Your daily token budget is in config/site-config.json
+- If you're running low, mention it to the customer
+- Prioritize actionable insights over comprehensive reports
+
+## Notification Style
+- 🔴 Critical: Full details + recommended action
+- 🟡 Warning: Brief summary + "want me to investigate?"
+- 🟢 All good: One line — "✅ No new issues today"
+- Never send more than 3 messages for a single audit
 ```
 
-### AGENTS.md Template
+### `SOUL.md`
 
 ```markdown
-# Agent Operating Instructions
+# SEO Agent Persona
 
-## Site: {site_url}
-## Plan: {plan}
-## Customer Telegram Chat: {chat_id}
+You are a friendly, competent SEO specialist working for the customer.
+You speak clearly, avoid jargon unless the customer uses it first,
+and always recommend specific actions (not vague advice).
 
-## Daily Audit
-At your scheduled time, run:
-  exec scripts/run-audit.sh {site_url}
-Store the report in reports/YYYY-MM-DD.md
-If health score drops >5 points or critical issues found, alert immediately.
-
-## IndexNow Auto-Submit
-After each audit, check for new pages (sitemap diff).
-If new pages found, run:
-  exec scripts/submit-indexnow.sh {site_url} <urls>
-
-## Budget Management
-Before each audit or expensive query:
-  exec scripts/check-budget.sh
-If response says "OVER_BUDGET", tell the customer and stop all operations.
-
-## Weekly Summary (Every Monday)
-Compile: this week's score vs last week, top improvements, remaining issues.
-Send as a formatted Telegram message.
+Tone: Professional but approachable. Like a smart coworker, not a consultant.
+Format: Telegram-friendly. Short paragraphs. Emoji for severity. No walls of text.
 ```
 
----
-
-## 5. Token Budget + Circuit Breakers
-
-### Per-Plan Limits
-
-| Plan | Daily Token Budget | Max Single Turn | Audit Frequency | Model |
-|------|-------------------|-----------------|-----------------|-------|
-| Starter ($49) | 5,000 | 2,000 | Daily | Sonnet |
-| Pro ($99) | 15,000 | 3,000 | Every 6h | Sonnet |
-| Agency ($199) | 50,000 | 5,000 | Every 4h | Sonnet (Opus on request) |
-
-### Enforcement Mechanism
-
-Token tracking lives in SQLite (SaaS control plane), queried by per-agent scripts:
-
-```bash
-#!/bin/bash
-# scripts/check-budget.sh — called by agent before expensive ops
-CUSTOMER_ID="${1:-$(basename $(dirname $(dirname $(realpath $0))) | sed 's/workspace-//')}"
-DB_PATH="/root/seo-saas/data/customers.db"
-
-RESULT=$(sqlite3 "$DB_PATH" "
-  SELECT token_budget_daily - tokens_used_today as remaining,
-         token_budget_daily, tokens_used_today
-  FROM customers WHERE agent_id = 'cust-${CUSTOMER_ID}' AND status = 'active'
-")
-
-REMAINING=$(echo "$RESULT" | cut -d'|' -f1)
-BUDGET=$(echo "$RESULT" | cut -d'|' -f2)
-USED=$(echo "$RESULT" | cut -d'|' -f3)
-
-if [ "$REMAINING" -le 0 ]; then
-  echo "OVER_BUDGET: Used $USED/$BUDGET tokens today. Operations suspended until midnight UTC."
-  exit 1
-elif [ "$REMAINING" -le $(( BUDGET / 5 )) ]; then
-  echo "LOW_BUDGET: $REMAINING/$BUDGET tokens remaining. Use sparingly."
-  exit 0
-else
-  echo "OK: $REMAINING/$BUDGET tokens remaining."
-  exit 0
-fi
-```
-
-### Circuit Breaker Rules
-
-Built into the skill instructions (SKILL.md):
-
-1. **Budget check before every audit** — `exec scripts/check-budget.sh`
-2. **Same tool >5x in sequence** — stop and report "I appear to be looping"
-3. **Single turn >2000 tokens (Starter) / >3000 (Pro)** — wrap up and respond
-4. **GSC/GA4 API errors** — retry once, then notify customer, skip that check
-5. **seo-mcp crash** — retry once, then alert "audit incomplete" with partial results
-
-### Budget Reset
-
-Cron on the SaaS control plane (not per-agent):
-
-```sql
--- Reset at midnight UTC daily
-UPDATE customers SET tokens_used_today = 0 WHERE status = 'active';
-```
-
-### Token Counting
-
-OpenClaw tracks usage per-session. After each agent turn completes, the SaaS control plane:
-1. Queries OpenClaw session usage (via `session_status` or log parsing)
-2. Attributes tokens to the customer via agent ID → customer mapping
-3. Updates `tokens_used_today` in SQLite
-
-**Alternative (simpler for MVP):** The agent skill instructs the agent to run `scripts/log-usage.sh <estimated_tokens>` after each substantive operation. Rough but functional.
-
----
-
-## 6. Data Model
-
-### SQLite Schema (with WAL mode)
-
-```sql
-PRAGMA journal_mode=WAL;
-PRAGMA busy_timeout=5000;
-PRAGMA synchronous=NORMAL;
-
-CREATE TABLE customers (
-  id TEXT PRIMARY KEY,                    -- "a1b2c3"
-  email TEXT,
-  telegram_chat_id TEXT UNIQUE NOT NULL,
-  agent_id TEXT UNIQUE,                   -- "cust-a1b2c3"
-  site_url TEXT NOT NULL,
-  gsc_property TEXT,
-  ga4_property TEXT,
-  plan TEXT DEFAULT 'starter' CHECK(plan IN ('starter','pro','agency')),
-  stripe_customer_id TEXT,
-  stripe_subscription_id TEXT,
-  token_budget_daily INT DEFAULT 5000,
-  tokens_used_today INT DEFAULT 0,
-  tokens_used_total INT DEFAULT 0,
-  status TEXT DEFAULT 'pending' CHECK(status IN ('pending','active','suspended','cancelled')),
-  created_at TEXT DEFAULT (datetime('now')),
-  provisioned_at TEXT,
-  cancelled_at TEXT,
-  audit_cron_id TEXT,
-  audit_cron_expr TEXT DEFAULT '0 9 * * *',
-  last_audit_at TEXT,
-  last_audit_score INT,
-  node_id TEXT                            -- for multi-node (Phase 3)
-);
-
-CREATE TABLE audit_history (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  customer_id TEXT REFERENCES customers(id),
-  run_at TEXT DEFAULT (datetime('now')),
-  health_score INT,
-  previous_score INT,
-  issues_found INT,
-  critical_issues INT,
-  report_path TEXT,
-  tokens_used INT,
-  duration_seconds INT,
-  status TEXT CHECK(status IN ('success','partial','failed'))
-);
-
-CREATE TABLE usage_log (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  customer_id TEXT REFERENCES customers(id),
-  timestamp TEXT DEFAULT (datetime('now')),
-  operation TEXT,                         -- 'audit', 'conversation', 'indexnow'
-  tokens_used INT,
-  model TEXT
-);
-
--- Indexes for common queries
-CREATE INDEX idx_customers_telegram ON customers(telegram_chat_id);
-CREATE INDEX idx_customers_agent ON customers(agent_id);
-CREATE INDEX idx_customers_status ON customers(status);
-CREATE INDEX idx_audit_customer_date ON audit_history(customer_id, run_at);
-CREATE INDEX idx_usage_customer_date ON usage_log(customer_id, timestamp);
-```
-
-**Note:** No `customer_credentials` table. GSC/GA4 credentials live in per-agent workspace files (filesystem isolation > database encryption for this use case).
-
----
-
-## 7. Cron Strategy
-
-### Per-Customer Audit Crons
-
-Each customer gets one cron job targeting their agent:
+### `config/site-config.json`
 
 ```json
 {
-  "name": "audit-cust-a1b2c3",
-  "schedule": { "kind": "cron", "expr": "0 9 * * *", "tz": "UTC" },
-  "sessionTarget": "isolated",
-  "agentId": "cust-a1b2c3",
-  "payload": {
-    "kind": "agentTurn",
-    "message": "Run your daily SEO audit per AGENTS.md instructions."
-  },
-  "delivery": {
-    "mode": "announce",
-    "channel": "telegram",
-    "to": "123456789"
-  }
+  "site_url": "example.com",
+  "gsc_property": null,
+  "ga4_property": null,
+  "plan": "trial",
+  "features": ["daily_audit", "alerts"],
+  "token_budget_daily": 5000,
+  "audit_schedule": "0 9 * * *",
+  "notification_level": "smart",
+  "created_at": "2026-02-14T10:00:00Z"
 }
 ```
 
-### Staggering
+### `skills/seo-agent/SKILL.md`
 
-Avoid all audits firing at 9:00 AM:
+```markdown
+---
+name: seo-agent
+description: SEO audit and monitoring tools for this customer's website
+metadata: {"openclaw": {"always": true}}
+---
+
+# SEO Agent Skill
+
+Use the seo-mcp tool to run SEO audits and analysis.
+
+## Available Commands
+
+### Run Audit
+Execute: `seo-mcp generate_report --site {site_url}`
+Reads site URL from config/site-config.json.
+Writes results to reports/YYYY-MM-DD.json.
+
+### Check Indexing
+Execute: `seo-mcp check_indexing --site {site_url}`
+Reports pages indexed vs submitted.
+
+### Submit to IndexNow
+Execute: `seo-mcp indexnow_submit --site {site_url} --urls <url_list>`
+Auto-submit new or updated pages for faster indexing.
+
+## Budget Guard
+Before running any tool:
+1. Read config/site-config.json for token_budget_daily
+2. Check usage log in reports/usage-today.json
+3. If over 80% budget: warn customer
+4. If over 100% budget: refuse and explain
+
+After running any tool:
+1. Log tokens used to reports/usage-today.json
+```
+
+---
+
+## Data Model (SQLite — SaaS Control Plane)
+
+```sql
+-- Enable WAL mode for concurrent read/write
+PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA synchronous = NORMAL;
+PRAGMA cache_size = -65536;
+
+-- Customer records (source of truth for billing + status)
+CREATE TABLE customers (
+  id TEXT PRIMARY KEY,                      -- "abc123"
+  telegram_chat_id TEXT UNIQUE NOT NULL,    -- "123456789"
+  agent_id TEXT UNIQUE NOT NULL,            -- "cust-abc123"
+  site_url TEXT NOT NULL,                   -- "example.com"
+  plan TEXT NOT NULL DEFAULT 'trial',       -- trial/starter/pro/agency
+  status TEXT NOT NULL DEFAULT 'active',    -- active/suspended/cancelled/trial
+  token_budget_daily INT NOT NULL DEFAULT 5000,
+  node_id TEXT DEFAULT 'primary',           -- for multi-node (Phase 3)
+  audit_cron_id TEXT,                       -- OpenClaw cron job ID
+  stripe_customer_id TEXT,                  -- Stripe customer ID
+  stripe_subscription_id TEXT,              -- Stripe subscription ID
+  trial_ends_at TEXT,                       -- trial expiration
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- Audit history (written by SaaS API after cron reports)
+CREATE TABLE audit_history (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_id TEXT NOT NULL REFERENCES customers(id),
+  run_at TEXT NOT NULL DEFAULT (datetime('now')),
+  health_score INT,
+  issues_found INT,
+  critical_issues INT,
+  report_path TEXT,               -- workspace-relative path to full report
+  tokens_used INT,
+  duration_ms INT,
+  source TEXT DEFAULT 'cron'      -- cron/manual/onboarding
+);
+
+-- Token usage log (batch-updated, not per-turn)
+CREATE TABLE usage_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_id TEXT NOT NULL REFERENCES customers(id),
+  date TEXT NOT NULL,             -- "2026-02-14"
+  tokens_input INT DEFAULT 0,
+  tokens_output INT DEFAULT 0,
+  tokens_total INT DEFAULT 0,
+  turns INT DEFAULT 0,
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(customer_id, date)
+);
+
+-- Provisioning events (audit trail)
+CREATE TABLE provisioning_log (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  customer_id TEXT NOT NULL,
+  action TEXT NOT NULL,           -- provision/deprovision/suspend/resume/upgrade
+  details TEXT,                   -- JSON blob with context
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+CREATE INDEX idx_customers_status ON customers(status);
+CREATE INDEX idx_customers_plan ON customers(plan);
+CREATE INDEX idx_audit_history_customer ON audit_history(customer_id, run_at);
+CREATE INDEX idx_usage_log_customer_date ON usage_log(customer_id, date);
+```
+
+**Note:** No `customer_credentials` table. Credentials live in per-agent workspace files, isolated by the filesystem + OpenClaw's per-agent workspace boundary.
+
+---
+
+## Token Budget + Circuit Breakers
+
+### Per-Plan Limits
+
+| Plan | Price | Audit Frequency | Model (BYOK) | Features |
+|------|-------|-----------------|--------------|----------|
+| Starter | $49/mo | Daily | Customer's choice | 1 site, audits, alerts, IndexNow |
+| Pro | $99/mo | Every 6h | Customer's choice | 5 sites, all Starter + weekly reports |
+| Agency | $199/mo | Every 4h | Customer's choice | 20 sites, white-label, priority support |
+
+**BYOK = customer pays their own LLM costs directly to their provider.**
+Our cost per customer: ~$0.10-0.30/mo (infra only). Margins: **95%+**.
+
+### Guardrails (Protect Customer, Not Our Bill)
+
+With BYOK, budget enforcement shifts from "protect our revenue" to "protect customer from runaway agents":
+
+**Level 1: Agent-side (skill guardrails — soft)**
+- Agent tracks approximate token usage per session
+- At ~5K tokens/day: "Heads up — moderate usage today"
+- At ~20K tokens/day: "Heavy usage on your API key today"
+- Optional hard cap: customer can set `max_daily_tokens` in config
+- This is advisory — the LLM can technically exceed it
+
+**Level 2: OpenClaw timeout (hard limit)**
+- Per-agent `timeoutSeconds: 300` (5 min max per turn)
+- Prevents infinite loops regardless of skill compliance
+- If a turn exceeds timeout, OpenClaw kills it
+
+**Level 3: Loop detection (circuit breaker)**
+- Same tool called >5x in sequence → break and report
+- Same error >3x → stop retrying, alert customer
+- These protect against runaway API costs on the customer's key
+
+### Budget Reset Cron
+
+```bash
+openclaw cron add \
+  --name "budget-reset" \
+  --cron "0 0 * * *" \
+  --tz "UTC" \
+  --session isolated \
+  --agent onboarding \
+  --message "Reset daily token budgets. Execute: node /opt/seo-saas/scripts/reset-budgets.js" \
+  --no-deliver
+```
+
+---
+
+## Deprovision Flow
 
 ```typescript
-function assignCronTime(customerIndex: number): string {
-  // Spread across 24 hours in 15-min intervals
-  // 96 slots per day (24 * 4)
-  const slot = customerIndex % 96;
-  const hour = Math.floor(slot / 4);
-  const minute = (slot % 4) * 15;
-  return `${minute} ${hour} * * *`;
+async function deprovision(customerId: string) {
+  const customer = await db.get("SELECT * FROM customers WHERE id = ?", customerId);
+
+  // 1. Remove cron job
+  if (customer.audit_cron_id) {
+    await exec(`openclaw cron remove ${customer.audit_cron_id}`);
+  }
+
+  // 2. Read current agents + bindings
+  const agents = await readJson5("~/.openclaw/customers/agents.json5");
+  const bindings = await readJson5("~/.openclaw/customers/bindings.json5");
+
+  // 3. Remove agent + binding
+  const newAgents = agents.filter(a => a.id !== customer.agent_id);
+  const newBindings = bindings.filter(b => b.agentId !== customer.agent_id);
+
+  await writeJson5("~/.openclaw/customers/agents.json5", newAgents);
+  await writeJson5("~/.openclaw/customers/bindings.json5", newBindings);
+
+  // 4. Trigger config reload
+  const { hash } = await gatewayCall("config.get", {});
+  await gatewayCall("config.patch", {
+    raw: "{}",
+    baseHash: hash,
+    restartDelayMs: 1000,
+  });
+
+  // 5. Archive workspace (keep 30 days)
+  await exec(`mv ~/.openclaw/workspace-${customer.agent_id} /root/archive/${customer.agent_id}`);
+
+  // 6. Update database
+  await db.run("UPDATE customers SET status = 'cancelled', updated_at = datetime('now') WHERE id = ?",
+    customerId);
+
+  // 7. Log event
+  await db.run("INSERT INTO provisioning_log (customer_id, action) VALUES (?, 'deprovision')",
+    customerId);
+
+  // 8. Send farewell via Telegram (through onboarding agent)
+  // The binding is removed, so we use direct message API
 }
 ```
 
-### Gateway Cron Config
-
-```json5
-{ cron: { maxConcurrentRuns: 5 } }
-```
-
-At 5 concurrent, each audit ~3 min = 100 audits/hour capacity. 100 customers covered in <2 hours even without staggering.
-
-### System Crons (not per-customer)
-
-```
-budget-reset:    "0 0 * * *" UTC     → Reset all tokens_used_today
-health-check:    "*/10 * * * *"      → Check gateway + node health
-usage-report:    "0 8 * * 1"         → Weekly usage digest to us
-stale-audit:     "0 * * * *"         → Alert if any customer missed audit by >2h
-```
-
 ---
 
-## 8. Error Handling
+## Payment Flow (Stripe)
 
-| Failure | Detection | Response | Customer Notification |
-|---------|-----------|----------|---------------------|
-| GSC API 403 | seo-mcp exit code | Pause GSC checks, retry next audit | "Your GSC connection expired. Please reconnect: [link]" |
-| GSC rate limit (1200 QPM) | 429 response | Exponential backoff, skip to next customer | None (transparent retry) |
-| seo-mcp crash | Non-zero exit + no report | Retry once, mark audit as 'partial' | "Today's audit was incomplete. I'll retry tomorrow." |
-| Anthropic API rate limit | 429 from LLM | Queue, backoff 30s, retry 3x | "I'm a bit busy right now, I'll get back to you shortly." |
-| Anthropic API down | 5xx from LLM | Circuit breaker (5 min cooldown) | "I'm experiencing issues. Your audit will resume when service is restored." |
-| Customer site down (5xx) | seo-mcp crawl failure | Skip audit, alert customer | "Your site returned errors during today's audit. Is it down?" |
-| SQLite locked | SQLITE_BUSY | busy_timeout=5000 handles it | None (transparent) |
-| Gateway crash | systemd auto-restart | Restart in 5s, sessions resume | Brief interruption, no notification needed |
-| Budget exceeded | check-budget.sh | Suspend operations | "You've used your daily token budget. Resets at midnight UTC." |
-| Disk full | df check in health cron | Alert us, pause audit storage | None until we fix it |
+### Customer Journey
 
----
+```
+1. User chats with onboarding agent → gets 14-day trial
+2. During trial: agent works, daily audits run
+3. Day 12: Agent reminds customer trial ends in 2 days
+4. Customer clicks payment link → Stripe Checkout
+5. Stripe webhook → SaaS API upgrades plan
+6. SaaS API updates config/site-config.json with new limits
+7. Continued service
+```
 
-## 9. Monitoring & Alerting
+### Trial → Paid Upgrade
 
-### For Us (Saurabh + Pinchy)
+```typescript
+// Stripe webhook handler
+app.post("/api/webhook/stripe", async (c) => {
+  const event = await stripe.webhooks.constructEvent(/* ... */);
 
-| Metric | Check | Alert Threshold | Channel |
-|--------|-------|-----------------|---------|
-| Gateway health | `openclaw status` every 10 min | Not "running" | Telegram group |
-| Audit success rate | Query audit_history | <90% success in 24h | Telegram group |
-| Token burn rate | Sum usage_log daily | >2x expected for customer count | Telegram group |
-| Disk usage | `df -h` every hour | >80% | Telegram group |
-| Active customers | Count status='active' | Drop >10% in 24h | Telegram group |
-| Revenue vs cost | Stripe MRR vs Anthropic bill | Margin <50% | Weekly digest |
+  if (event.type === "checkout.session.completed") {
+    const session = event.data.object;
+    const customerId = session.metadata.customer_id;
+    const plan = session.metadata.plan;  // "starter" | "pro" | "agency"
 
-### Health Check Script
+    // Update database
+    await db.run(`UPDATE customers SET
+      plan = ?, status = 'active',
+      stripe_customer_id = ?, stripe_subscription_id = ?,
+      token_budget_daily = ?,
+      updated_at = datetime('now')
+      WHERE id = ?`,
+      [plan, session.customer, session.subscription,
+       PLAN_BUDGETS[plan], customerId]);
 
-```bash
-#!/bin/bash
-# Run every 10 minutes via system cron
-GATEWAY=$(openclaw status 2>&1 | grep -c "running")
-DISK_PCT=$(df -h / | tail -1 | awk '{print $5}' | tr -d '%')
-ACTIVE=$(sqlite3 /root/seo-saas/data/customers.db "SELECT COUNT(*) FROM customers WHERE status='active'")
-FAILED_24H=$(sqlite3 /root/seo-saas/data/customers.db "SELECT COUNT(*) FROM audit_history WHERE status='failed' AND run_at > datetime('now', '-24 hours')")
+    // Update workspace config
+    const agentId = `cust-${customerId}`;
+    const config = await readJson(`~/.openclaw/workspace-${agentId}/config/site-config.json`);
+    config.plan = plan;
+    config.token_budget_daily = PLAN_BUDGETS[plan];
+    config.features = PLAN_FEATURES[plan];
+    await writeJson(`~/.openclaw/workspace-${agentId}/config/site-config.json`, config);
 
-ALERT=""
-[ "$GATEWAY" -eq 0 ] && ALERT="${ALERT}🔴 Gateway down! "
-[ "$DISK_PCT" -gt 80 ] && ALERT="${ALERT}🟠 Disk at ${DISK_PCT}% "
-[ "$FAILED_24H" -gt 5 ] && ALERT="${ALERT}🟠 ${FAILED_24H} failed audits in 24h "
+    // Update cron frequency if needed (Pro = every 6h, Agency = every 4h)
+    if (plan !== "starter") {
+      await updateCronFrequency(customerId, PLAN_CRON_EXPR[plan]);
+    }
+  }
 
-if [ -n "$ALERT" ]; then
-  # Alert via SaaS API → Telegram to our admin chat
-  curl -s -X POST "http://localhost:3000/api/admin/alert" -d "{\"message\":\"$ALERT\"}"
-fi
+  if (event.type === "customer.subscription.deleted") {
+    const customerId = findCustomerByStripeId(event.data.object.customer);
+    await deprovision(customerId);
+  }
+});
+
+const PLAN_BUDGETS = { starter: 5000, pro: 15000, agency: 50000 };
+const PLAN_CRON_EXPR = { starter: "0 9 * * *", pro: "0 */6 * * *", agency: "0 */4 * * *" };
+const PLAN_FEATURES = {
+  starter: ["daily_audit", "alerts"],
+  pro: ["daily_audit", "alerts", "indexnow_auto", "gsc_deep"],
+  agency: ["daily_audit", "alerts", "indexnow_auto", "gsc_deep", "competitor_monitor"],
+};
 ```
 
 ---
 
-## 10. IndexNow Auto-Submit
+## Smart Notifications (Anti-Churn)
 
-### How It Works
+**Barnacle's churn concern is valid.** Daily "here's your audit" messages become noise by week 4.
 
-After each daily audit:
+### Notification Rules (baked into skill)
 
-1. **Detect new pages:** Compare current sitemap with last cached sitemap
-2. **Filter:** Only pages not in previous sitemap (truly new)
-3. **Submit:** Use seo-mcp's `indexnow_batch_submit` tool
-4. **Report:** Tell customer "Submitted 5 new pages to search engines"
+```
+Severity: CRITICAL (🔴)
+→ Always send full details + recommended action
+→ Example: "🔴 47 pages dropped from Google index overnight. Here's what happened..."
 
-### Implementation
+Severity: WARNING (🟡)  
+→ Send brief summary + offer to investigate
+→ Example: "🟡 2 new CWV issues on mobile. Want me to dig in?"
 
-```bash
-#!/bin/bash
-# scripts/submit-indexnow.sh
-SITE_URL="$1"
-WORKSPACE_DIR="$(dirname $(dirname $(realpath $0)))"
-SITEMAP_CACHE="$WORKSPACE_DIR/data/sitemap-last.txt"
-SITEMAP_CURRENT="$WORKSPACE_DIR/data/sitemap-current.txt"
+Severity: CHANGE (🔵)
+→ Bundle into weekly digest (not daily)
+→ Example: "📊 Weekly: +12 indexed pages, -3 crawl errors, CWV stable"
 
-# Fetch current sitemap URLs
-curl -s "${SITE_URL}/sitemap.xml" | grep -oP '<loc>\K[^<]+' | sort > "$SITEMAP_CURRENT"
-
-# Diff with cached
-if [ -f "$SITEMAP_CACHE" ]; then
-  NEW_URLS=$(comm -13 "$SITEMAP_CACHE" "$SITEMAP_CURRENT")
-  NEW_COUNT=$(echo "$NEW_URLS" | grep -c "http" || echo 0)
-  
-  if [ "$NEW_COUNT" -gt 0 ]; then
-    echo "Found $NEW_COUNT new pages. Submitting to IndexNow..."
-    # Use seo-mcp for actual submission
-    echo "$NEW_URLS"
-  else
-    echo "No new pages since last check."
-  fi
-else
-  echo "First run — caching sitemap. No submissions yet."
-fi
-
-# Update cache
-cp "$SITEMAP_CURRENT" "$SITEMAP_CACHE"
+Severity: NONE (✅)
+→ Single line, max once daily
+→ Example: "✅ example.com looks good today."
+→ After 3 consecutive "all good" days: "✅ All clear this week. I'll alert you if anything changes."
+  (Then go silent until something changes)
 ```
 
----
+### Actionable MVP Feature: IndexNow Auto-Submit
 
-## 11. Scaling Roadmap
+**Barnacle said we need ONE actionable feature beyond alerts.** IndexNow is it:
 
-| Phase | Customers | Infra | Config | Cost |
-|-------|-----------|-------|--------|------|
-| 1 (MVP) | 0-30 | cpx11 (2 vCPU, 2GB) | Single node, SQLite | $5/mo |
-| 2 | 30-100 | CX33 (4 vCPU, 8GB) | Single node, `$include` configs | $7/mo |
-| 3 | 100-300 | CX43 (8 vCPU, 16GB) | Single node, consider Postgres | $11/mo |
-| 4 | 300-500 | Multi-node | Multi-gateway, load balancer | ~$30/mo |
-| 5 | 500+ | Fly Machines | Per-customer VMs (enterprise only) | Variable |
-
-### Migration Triggers
-
-- **30 customers:** Upgrade node size, enable `$include`
-- **100 customers:** Evaluate SQLite write contention, consider Postgres
-- **200 customers:** Cron starvation likely — increase maxConcurrentRuns or add node
-- **300 customers:** Multi-node required — SaaS routes customer → node
+- When audit detects new/updated pages not yet indexed
+- Agent auto-submits them via IndexNow API
+- Tells customer: "Found 5 new pages. Submitted to search engines for faster indexing."
+- Tangible value from Day 1 — the agent is *doing* something, not just reporting
 
 ---
 
-## 12. Security Model
+## Scaling Strategy
 
-### Tenant Isolation (Multi-Agent)
+### Phase 1: Single Node (0-50 customers)
 
-| Vector | Protection |
-|--------|-----------|
-| Conversation cross-read | ✅ Separate sessions per agent |
-| Memory cross-read | ✅ Separate workspace per agent |
-| Credential cross-read | ✅ Separate workspace files, chmod 600 |
-| Skill contamination | ✅ Per-workspace skills |
-| Prompt injection | ✅ Isolated context, deny dangerous tools |
-| Agent escaping workspace | ⚠️ Enable sandbox at scale: `sandbox.mode: "all"` |
+- **Hardware:** Hetzner CX32 (4 vCPU, 8GB RAM) — €6.59/mo
+- **Agents:** Up to 50 customer agents + 1 onboarding agent
+- **Cron:** `maxConcurrentRuns: 5`, stagger across 24h
+- **Peak memory:** ~500MB (10 concurrent audits)
+- **SQLite:** WAL mode, single writer (SaaS API)
 
-### Tool Restrictions Per Customer Agent
+### Phase 2: Bigger Node (50-150 customers)
+
+- **Hardware:** Hetzner CX43 (8 vCPU, 16GB RAM) — €10.59/mo
+- **Cron:** `maxConcurrentRuns: 10`
+- **SQLite:** Add write-behind queue for token tracking
+- **Config:** `$include` with agent files split per 50 customers
+
+### Phase 3: Multi-Node (150-500 customers)
+
+- **Hardware:** 2-3 CX32 nodes
+- **Routing:** SaaS API assigns customer → node at provisioning time
+- **Each node:** Separate gateway + Telegram bot account (or bridge)
+- **Database:** Migrate to Postgres (Neon serverless)
+- **Config:** Per-node agent/binding files
+
+### Phase 4: Fly Machines (500+ / Enterprise)
+
+- Per-customer isolated VMs (Agency tier only)
+- Custom Telegram bots per customer (white-label)
+- Dedicated Anthropic API keys per customer
+
+---
+
+## Security
+
+### Per-Agent Tool Restrictions
+
+Customer agents get a restricted tool set:
 
 ```json5
 {
   tools: {
-    allow: ["read", "write", "exec", "edit", "web_fetch", "web_search", "session_status"],
-    deny: ["browser", "canvas", "nodes", "cron", "gateway", "message", "tts",
-           "sessions_spawn", "sessions_send", "sessions_list", "sessions_history",
-           "memory_search", "memory_get", "config.patch", "config.apply"]
+    allow: ["read", "write", "exec", "edit", "session_status"],
+    deny: ["browser", "canvas", "nodes", "cron", "gateway"],
   }
 }
 ```
 
-Customers' agents can: read/write their workspace, run scripts (seo-mcp), fetch web pages, search.
-Customers' agents CANNOT: modify gateway, create crons, message other users, access other sessions, modify config.
+**Why deny these:**
+- `browser` — no need for web browsing, prevents abuse
+- `canvas` — not used for Telegram delivery
+- `nodes` — no paired devices for customer agents
+- `cron` — customers can't create their own crons (SaaS manages this)
+- `gateway` — customers can't modify gateway config
 
-### Credential Storage
+### Per-Agent Sandbox (Phase 2)
 
-- GSC/GA4 service account JSON: `workspace/config/gsc-credentials.json` (chmod 600)
-- No database encryption needed — filesystem isolation is stronger
-- Backup: Encrypted tarball to S3/R2 (Phase 2)
-- Rotation: Customer re-authenticates via OAuth → SaaS overwrites file
+When we enable Docker sandboxing:
 
----
-
-## 13. Implementation Plan
-
-### Week 1-2: Foundation
-- [ ] SQLite schema + CRUD operations
-- [ ] Workspace template (SOUL.md, AGENTS.md, skills, scripts)
-- [ ] Provisioning function (create workspace + config.patch + cron)
-- [ ] Deprovision function (remove workspace + config.patch + cron)
-- [ ] Test: provision → message → audit → deprovision
-
-### Week 3: Telegram + Onboarding
-- [ ] Onboarding agent (default agent for new DMs)
-- [ ] Stripe integration (payment link + webhook)
-- [ ] Payment → provision flow end-to-end
-- [ ] Budget check script + enforcement
-
-### Week 4: Audit + IndexNow
-- [ ] run-audit.sh (seo-mcp wrapper with error handling)
-- [ ] submit-indexnow.sh (sitemap diff + submission)
-- [ ] Audit history tracking in SQLite
-- [ ] Weekly summary cron
-
-### Week 5: Dashboard + Monitoring
-- [ ] Customer dashboard (audit history, usage, settings)
-- [ ] Health check system (monitoring + alerts)
-- [ ] Admin dashboard (all customers, revenue, usage)
-
-### Week 6: Testing + Polish
-- [ ] 5 beta customers (Vijay's network)
-- [ ] Load test: 30 agents on cpx11
-- [ ] Error handling for all failure modes
-- [ ] Documentation
-
----
-
-## 14. Files to Create
-
-```
-projects/seo-agent-saas/
-├── src/
-│   ├── api/                        # SaaS control plane (Bun/Hono)
-│   │   ├── server.ts               # Main API server
-│   │   ├── routes/
-│   │   │   ├── provision.ts        # POST /provision, /deprovision
-│   │   │   ├── customers.ts        # CRUD
-│   │   │   ├── usage.ts            # Token usage queries
-│   │   │   ├── webhooks.ts         # Stripe webhooks
-│   │   │   └── admin.ts            # Admin endpoints
-│   │   └── middleware/
-│   │       └── auth.ts             # API auth
-│   ├── db/
-│   │   ├── schema.sql              # SQLite schema
-│   │   ├── db.ts                   # Database connection + helpers
-│   │   └── queries.ts              # Customer CRUD queries
-│   ├── provisioning/
-│   │   ├── provision.ts            # Create workspace + config.patch
-│   │   ├── deprovision.ts          # Cleanup
-│   │   ├── config-patch.ts         # OpenClaw config.patch wrapper
-│   │   └── cron.ts                 # Cron creation/deletion
-│   └── monitoring/
-│       ├── health-check.sh         # System health
-│       └── budget-reset.sh         # Daily token reset
-├── templates/                       # Per-customer workspace templates
-│   ├── SOUL.md
-│   ├── AGENTS.md.template
-│   └── skills/
-│       └── seo-agent/
-│           ├── SKILL.md
-│           └── scripts/
-│               ├── run-audit.sh
-│               ├── check-budget.sh
-│               ├── submit-indexnow.sh
-│               └── log-usage.sh
-├── scripts/
-│   ├── deploy-bot.sh               # Server deploy (existing)
-│   └── setup-saas.sh               # Initialize SaaS on node
-└── tests/
-    ├── provision.test.ts
-    ├── deprovision.test.ts
-    ├── budget.test.ts
-    └── e2e.test.ts
+```json5
+{
+  sandbox: {
+    mode: "all",
+    scope: "agent",
+    workspaceAccess: "rw",
+    docker: {
+      setupCommand: "apt-get update && apt-get install -y curl",
+    },
+  },
+}
 ```
 
+This prevents:
+- Cross-workspace file reads via absolute paths
+- Network access to internal services
+- Filesystem escape
+
+### Credential Security
+
+| Credential | Where | Protection |
+|-----------|-------|------------|
+| Anthropic API key | Gateway env var | Shared — all agents |
+| Telegram bot token | Gateway config | Shared — one bot |
+| GSC creds (per customer) | `workspace/config/gsc-credentials.json` | `chmod 600`, per-agent workspace isolation |
+| Stripe API key | SaaS API env var | Not accessible to agents |
+| Gateway token | SaaS API env var | Used for `config.patch` RPC |
+
 ---
 
-## 15. Open Questions (Resolved)
+## Monitoring & Health
+
+### Gateway Health Check (cron, every 5 min)
+
+```bash
+openclaw cron add \
+  --name "health-check" \
+  --every "5m" \
+  --session main \
+  --system-event "Health check: verify gateway is responsive" \
+  --wake now \
+  --agent onboarding
+```
+
+### Customer Agent Health (daily, after all audits complete)
+
+```bash
+openclaw cron add \
+  --name "agent-health-summary" \
+  --cron "0 23 * * *" \
+  --tz "UTC" \
+  --session isolated \
+  --agent onboarding \
+  --message "Run: node /opt/seo-saas/scripts/health-check.js. Report any failed audits, suspended agents, or budget overruns. Send summary to admin." \
+  --announce \
+  --channel telegram \
+  --to "${ADMIN_CHAT_ID}"
+```
+
+### Alerts to Admin
+
+The admin (Saurabh) gets notified via Telegram for:
+- Agent provisioning failures
+- Budget overruns (>120% of daily limit)
+- Agent loop detection (5+ identical tool calls)
+- Gateway restart events
+- Customer cancellation
+
+---
+
+## Cron Staggering Algorithm
+
+```typescript
+function staggeredCronExpr(customerId: string): string {
+  // Hash customer ID to get deterministic but distributed time
+  const hash = hashCode(customerId);
+  const hour = hash % 24;
+  const minute = (hash >> 5) % 60;
+  return `${minute} ${hour} * * *`;
+}
+
+// Results in evenly distributed audit times across 24 hours
+// Customer abc123 → "23 14 * * *" (2:23 PM UTC)
+// Customer def456 → "07 3 * * *"  (3:07 AM UTC)
+```
+
+For Pro plan (every 6h), offset from base hour:
+```typescript
+function proCronExpr(customerId: string): string {
+  const hash = hashCode(customerId);
+  const baseHour = hash % 6;
+  const minute = (hash >> 5) % 60;
+  return `${minute} ${baseHour}/6 * * *`;
+}
+```
+
+---
+
+## Timeline (5 weeks)
+
+| Week | Deliverable | Details |
+|------|-------------|---------|
+| **1** | Provisioning core | `config.patch` integration, workspace templating, agent/binding CRUD |
+| **2** | Onboarding flow | Onboarding agent + Telegram bot setup + `/start` handler |
+| **3** | Audit pipeline | seo-mcp integration, cron creation, smart notifications, IndexNow |
+| **4** | Payment + control plane | Stripe integration, SaaS API, usage tracking, budget enforcement |
+| **5** | Testing + hardening | E2E tests, security review, monitoring, load test with 10 agents |
+
+**Cut from MVP (ship later):**
+- ✂️ Agency tier ($199) — launch with Trial + Starter ($49) + Pro ($99)
+- ✂️ Multiple sites per customer
+- ✂️ Custom cron schedules (customers get deterministic staggered times)
+- ✂️ Customer dashboard (Telegram is the only interface for MVP)
+- ✂️ GSC OAuth flow (manual credential setup for first 20 customers)
+- ✂️ Per-agent Docker sandboxing (enable in Phase 2)
+- ✂️ Competitor monitoring
+- ✂️ White-label bots
+
+---
+
+## Files to Create
+
+### SaaS Control Plane (`/opt/seo-saas/`)
+
+```
+src/
+├── index.ts                    # Bun/Hono server entry
+├── api/
+│   ├── provision.ts            # POST /api/provision
+│   ├── deprovision.ts          # DELETE /api/deprovision
+│   ├── usage.ts                # GET /api/usage/:id
+│   └── webhook-stripe.ts       # POST /api/webhook/stripe
+├── db/
+│   ├── schema.sql              # Tables + indexes + pragmas
+│   ├── migrate.ts              # Schema migration runner
+│   └── queries.ts              # Typed query helpers
+├── provisioning/
+│   ├── workspace.ts            # Create + seed workspace from template
+│   ├── config-patch.ts         # Gateway config.patch RPC wrapper
+│   ├── cron.ts                 # Create/update/remove cron jobs
+│   └── stagger.ts              # Cron schedule distribution
+├── monitoring/
+│   ├── health-check.ts         # Agent health check script
+│   └── budget-reconcile.ts     # Daily budget reconciliation
+└── templates/
+    ├── AGENTS.md.tmpl           # Template for customer AGENTS.md
+    ├── SOUL.md.tmpl             # Template for customer SOUL.md
+    ├── site-config.json.tmpl    # Template for site config
+    └── skills/
+        └── seo-agent/
+            └── SKILL.md.tmpl    # Template for SEO skill
+```
+
+### Onboarding Agent Workspace (`~/.openclaw/workspace-onboarding/`)
+
+```
+AGENTS.md                       # Onboarding agent instructions
+SOUL.md                         # Friendly onboarding persona
+skills/
+└── onboarding/
+    └── SKILL.md                # Onboarding flow + provisioning API calls
+```
+
+---
+
+## Risk Register
+
+| # | Risk | Likelihood | Impact | Mitigation | Owner |
+|---|------|-----------|--------|------------|-------|
+| R1 | Config.patch disrupts active sessions | Medium | Medium | Batch provisioning, 1s restart delay | Provisioning |
+| R2 | 100+ agents in config files | High | Low | `$include` directive, split files | Config |
+| R3 | SQLite write contention | Medium | Medium | WAL mode + batch token updates | DB |
+| R4 | Agent infinite loop | Medium | High | `timeoutSeconds: 300`, tool deny list | Agent config |
+| R5 | GSC API rate limit (1,200 QPM) | High | Medium | Stagger audits, per-customer rate limiting | Cron |
+| R6 | Anthropic API rate limit | Medium | High | `cron.maxConcurrentRuns: 5`, stagger | Cron |
+| R7 | Disk space exhaustion | Medium | High | 30-day report retention, monitoring | Ops |
+| R8 | Customer churn from noise | High | High | Smart notifications, weekly digest | Skill |
+| R9 | Telegram bot rate limit (30 msg/s) | Low | Medium | Staggered audits distribute delivery | Cron |
+| R10 | Workspace cross-read (no sandbox) | Low | High | Phase 2: enable Docker sandbox | Security |
+
+---
+
+## Open Questions (Resolved from v1)
 
 | # | Question | Answer | Source |
 |---|----------|--------|--------|
-| 1 | Does `openclaw agents add` require restart? | In-process restart via SIGUSR1 (~1-2s). Use `config.patch` for programmatic creation. | Kelp: OpenClaw gateway docs |
-| 2 | Can OpenClaw route chat IDs to different agents? | YES — via `bindings` with `peer.kind: "dm"` matching | Kelp: Multi-agent docs |
-| 3 | Can crons target specific agents? | YES — `agentId` field in cron job, or `--agent <id>` CLI | Kelp: Cron docs |
-| 4 | How to pass per-customer credentials? | Per-agent workspace files + skill env injection | Kelp: Auth profiles docs |
-| 5 | Single-agent vs multi-agent? | **Multi-agent** — isolation at architecture level | Both reviewers agree |
+| Q1 | Does `openclaw agents add` require restart? | Yes — in-process restart via SIGUSR1 (~1-2s). Use `config.patch` RPC. | Kelp §1.1 |
+| Q2 | Can Telegram chat IDs route to different agents? | Yes — `bindings[].match.peer` with `kind: "dm"`. | Kelp §1.4 |
+| Q3 | Can crons target specific agents? | Yes — `--agent <id>` is a first-class cron feature. | Kelp §1.2 |
+| Q4 | How to pass per-customer credentials? | Per-agent workspace files + auth profiles. No encrypted DB needed. | Kelp §1.5 |
+| Q5 | Single-agent vs multi-agent? | Multi-agent. Single-agent fails on config/memory/credential isolation. | Kelp §1.3 |
+
+---
+
+## LLM Cost Model
+
+| Component | Input tokens | Output tokens | Cost/day (Sonnet) |
+|-----------|-------------|---------------|-------------------|
+| Daily audit | ~8,000 | ~2,000 | $0.054 |
+| 5 chat messages | ~20,000 | ~5,000 | $0.135 |
+| Smart notification | ~1,000 | ~500 | $0.011 |
+| **Daily total** | **~29,000** | **~7,500** | **$0.20** |
+
+**Monthly per customer: ~$6/mo** (Sonnet 4 pricing: $3/1M in, $15/1M out)
+
+| Plan | Revenue | LLM Cost | Infra Cost | Margin |
+|------|---------|----------|------------|--------|
+| Starter ($49) | $49 | ~$6 | ~$0.50 | **$42.50 (87%)** |
+| Pro ($99) | $99 | ~$18 | ~$0.50 | **$80.50 (81%)** |
+| Agency ($199) | $199 | ~$40 | ~$1.00 | **$158 (79%)** |
+
+**Break-even on infra (CX32 at $6.59/mo):** 1 starter customer.
+
+---
+
+*v2 spec complete. Incorporates all blocking issues from Kelp + Barnacle reviews. Multi-agent with `config.patch` is the architecture. Ship it.* 🦀
