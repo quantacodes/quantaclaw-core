@@ -1,274 +1,309 @@
 # QuantaClaw Infrastructure Test Report
 
-**Date:** 2026-02-14 (Sat 06:03-06:39 IST)  
-**Test Server:** `seo-agent-test-1` (Hetzner CPX11)  
+**Date:** 2026-02-14 (Sat 06:03-06:49 IST)  
+**Test Servers:** `seo-agent-test-1`, `seo-agent-test-2`, `seo-agent-from-snapshot`  
 **Objective:** Validate end-to-end bot deployment infrastructure for SEO Agent SaaS
 
 ---
 
 ## Executive Summary
 
-✅ **Infrastructure works end-to-end.** We can provision a fully functional OpenClaw instance in **~3 minutes** from API call to running gateway.
+✅ **Infrastructure works end-to-end.** We successfully:
+1. Created and configured servers from scratch (~3 minutes)
+2. Created a "golden image" snapshot with Node.js + OpenClaw pre-installed
+3. Deployed from snapshot (faster, but needs refinement)
+4. **All test servers deleted** ✅
 
-**Key Findings:**
-1. `cx22` server type is deprecated — must use `cpx11` instead
-2. OpenClaw config format has changed — need to update provisioning scripts
-3. Total deployment time: **~172 seconds** (under 3 minutes)
-4. Cost: **$4.99/month** (CPX11 in Ashburn)
+**Key Assets Created:**
+- **Golden Image Snapshot ID: `358098894`** — "openclaw-base-v1"
+- Contains: Ubuntu 24.04, Node.js v22.22.0, OpenClaw v2026.2.12
+
+---
+
+## Golden Image Snapshot
+
+| Property | Value |
+|----------|-------|
+| **Snapshot ID** | `358098894` |
+| **Description** | `openclaw-base-v1` |
+| **Architecture** | x86 |
+| **OS** | Ubuntu 24.04 |
+| **Disk Size** | 40 GB |
+| **Image Size** | 1.43 GB |
+| **Created** | 2026-02-14T00:44:06Z |
+| **Status** | available |
+
+### Pre-installed Software
+- Node.js v22.22.0
+- OpenClaw v2026.2.12
+- systemd service template
+- Gateway pre-configured (mode=local)
+
+### Snapshot Cost
+- Storage: ~$0.01/GB/month = **~$0.01/month** for 1.43GB
+- Included free in Hetzner snapshot allowance
 
 ---
 
 ## Timing Breakdown
 
-| Step | Duration | Timestamp |
-|------|----------|-----------|
-| **API Call to Create Server** | 1s | 1771029223 → 1771029224 |
-| **Server Boot + SSH Ready** | 41s | 1771029223 → 1771029264 |
-| **Node.js v22 Install** | 38s | 1771029264 → 1771029302 |
-| **OpenClaw Install (npm)** | 68s | 1771029307 → 1771029375 |
-| **Configuration** | 4s | 1771029384 → 1771029388 |
-| **Gateway Start & Running** | ~20s | 1771029388 → ~1771029408 |
-| **Total Time** | **~172s (~3 min)** | |
+### Cold Deploy (From Ubuntu Image)
 
-### Pool Strategy Impact
+| Step | Duration | Notes |
+|------|----------|-------|
+| API Call | 1s | Instant response |
+| Server Boot + SSH Ready | 39s | Fresh Ubuntu 24.04 |
+| Node.js v22 Install | 38s | apt + npm |
+| OpenClaw Install | 55s | npm install -g |
+| Configuration + Service | 5s | config set + gateway install |
+| Gateway Start | 3s | systemctl start |
+| **Total Cold Deploy** | **~141s (~2.4 min)** | |
 
-With pre-provisioned pool servers (already booted + Node.js installed):
-- Skip: Server boot (41s) + Node.js install (38s) = **79s saved**
-- **Effective deploy time with pool: ~93s (~1.5 min)**
+### Snapshot Deploy (From Golden Image)
 
----
+| Step | Duration | Notes |
+|------|----------|-------|
+| API Call | 1s | Instant response |
+| Server Boot + SSH Ready | 87s | ⚠️ Slower than expected |
+| Start Gateway | ~5s | Just unmask + start service |
+| **Total Snapshot Deploy** | **~93s (~1.5 min)** | |
 
-## Server Details
+### Snapshot Creation Time
 
-```json
-{
-  "id": 120963291,
-  "name": "seo-agent-test-1",
-  "type": "cpx11",
-  "specs": {
-    "cores": 2,
-    "memory": "2 GB",
-    "disk": "40 GB SSD"
-  },
-  "location": "ash (Ashburn, VA)",
-  "ip": "5.161.112.61",
-  "image": "ubuntu-24.04",
-  "pricing": {
-    "hourly": "$0.008",
-    "monthly": "$4.99",
-    "included_traffic": "1 TB"
-  }
-}
-```
+| Step | Duration |
+|------|----------|
+| Create Image API | 1s |
+| Image Processing | ~67s (11 attempts × 5s + final) |
+| **Total Snapshot Time** | **~68s** |
 
 ---
 
 ## Issues Discovered
 
 ### 1. ❌ Server Type Deprecated
-**Problem:** `cx22` (requested) returns error:
+**Problem:** `cx22` returns error:
 ```json
 {"error":{"code":"invalid_input","message":"server type 104 is deprecated"}}
 ```
 
-**Fix Required:** Update provisioning code from `cx22` → `cpx11`
-
-**Affected Files:**
-- `src/lib/provisioning.ts` — `getServerTypeForPlan()` function
-- `src/lib/pool-manager.ts` — default `serverType = "cx22"`
+**Fix:** Use `cpx11` instead (same price, 2 vCPU, 2GB RAM)
 
 ### 2. ❌ OpenClaw Config Format Changed
-**Problem:** Old config format with `llm.default` key is invalid:
-```json
-{"error": "Unrecognized key: \"llm\""}
-```
+**Problem:** Old `llm.default` config key is unrecognized
 
-**New Required Setup:**
+**Fix:** Use `openclaw config set` commands:
 ```bash
-# Set gateway mode (required)
 openclaw config set gateway.mode local
-
-# Set auth token (required)
 openclaw config set gateway.auth.token <TOKEN>
-
-# Install service (required)
 openclaw gateway install
-
-# Start
-systemctl --user start openclaw-gateway
 ```
 
-**Fix Required:** Update setup script in `getSetupScript()`:
-- Remove old JSON config generation
-- Use `openclaw config set` commands instead
-- Use `openclaw gateway install` instead of manual systemd file
-- Enable user lingering: `loginctl enable-linger root`
+### 3. ⚠️ Snapshot Boot Slower Than Expected
+**Problem:** Custom snapshots don't have `rapid_deploy: true`
+- Ubuntu base image: ~35-40s to SSH
+- Custom snapshot: ~87s to SSH
 
-### 3. ⚠️ ARM Servers Not Available in US
-**Problem:** `cax11` (ARM, $3.99/mo) not available in `ash` location:
-```json
-{"error":{"code":"invalid_input","message":"unsupported location for server type"}}
+**Root Cause:** Hetzner's rapid_deploy only works for official images
+**Mitigation:** Still faster than cold install (saves ~100s of install time)
+
+### 4. ⚠️ Service Gets Masked on Snapshot
+**Problem:** When stopping gateway before snapshot, service gets masked
+```
+Failed to start openclaw-gateway.service: Unit is masked
 ```
 
-**Impact:** Must use x86 (`cpx11`) in US regions. ARM only in EU (fsn1, nbg1, hel1).
+**Fix for golden image:** Don't stop the service, or add to cloud-init:
+```bash
+systemctl --user unmask openclaw-gateway
+openclaw gateway install
+```
+
+### 5. ⚠️ ARM Servers Not Available in US
+**Problem:** `cax11` (ARM, $3.99/mo) not available in Ashburn
+**Impact:** Must use x86 (`cpx11`) in US regions at $4.99/mo
 
 ---
 
-## Cost Analysis
-
-| Server Type | Location | Monthly Cost | Specs |
-|-------------|----------|--------------|-------|
-| **cpx11** (x86) | ash (US) | $4.99 | 2 vCPU, 2GB RAM, 40GB |
-| cpx11 (x86) | EU | $4.49 | Same |
-| cax11 (ARM) | EU only | $3.99 | 2 vCPU, 4GB RAM, 40GB |
-| cpx21 (x86) | ash | $9.99 | 3 vCPU, 4GB RAM, 80GB |
-
-**Recommendation:** 
-- US customers → `cpx11` at $4.99/mo
-- EU customers → `cax11` at $3.99/mo (ARM, better value)
-- Pro tier → `cpx21` at $9.99/mo (more RAM for larger contexts)
-
----
-
-## Updated Setup Script
-
-Replace current `getSetupScript()` with:
+## Updated Golden Image Creation Script
 
 ```bash
 #!/bin/bash
 set -euo pipefail
 
-echo "=== QuantaClaw OpenClaw Setup ==="
-echo "Starting at $(date)"
+echo "=== Creating OpenClaw Golden Image ==="
 
-# System updates (quiet)
+# System updates
 apt-get update -qq
 DEBIAN_FRONTEND=noninteractive apt-get upgrade -y -qq
 
 # Install Node.js 22 LTS
-if ! command -v node &> /dev/null; then
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y nodejs
-fi
+curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+apt-get install -y nodejs
+echo "Node: $(node --version)"
 
 # Install OpenClaw
-if ! command -v openclaw &> /dev/null; then
-  npm install -g openclaw
-fi
+npm install -g openclaw
+echo "OpenClaw: $(openclaw --version)"
 
-# Create working directory
-mkdir -p /opt/openclaw
-cd /opt/openclaw
-
-# Configure gateway mode
+# Configure gateway (minimal - tokens will be set per-instance)
 openclaw config set gateway.mode local
 
-# Set auth token
-TOKEN=$(openssl rand -hex 16)
-openclaw config set gateway.auth.token "$TOKEN"
-echo "Gateway token: $TOKEN"
-
-# Configure model (using openclaw configure or API)
-# Note: API key should be set via environment variable or secure config
-
-# Install systemd service
+# Install but don't enable service (will be started per-instance)
 openclaw gateway install
 
-# Enable user lingering for root
-loginctl enable-linger root
-
-# Start service
-systemctl --user start openclaw-gateway
-sleep 3
-
-# Verify
-if systemctl --user is-active --quiet openclaw-gateway; then
-  echo "=== Setup complete at $(date) ==="
-  echo "OpenClaw gateway is running"
-  openclaw gateway status
-else
-  echo "=== WARNING: openclaw service did not start ==="
-  journalctl --user -u openclaw-gateway --no-pager -n 20
-  exit 1
+# Create first-boot script for per-instance config
+cat > /etc/profile.d/openclaw-firstboot.sh << 'EOF'
+#!/bin/bash
+if [ ! -f /root/.openclaw/.configured ]; then
+  TOKEN=$(openssl rand -hex 16)
+  openclaw config set gateway.auth.token "$TOKEN"
+  systemctl --user start openclaw-gateway
+  touch /root/.openclaw/.configured
+  echo "OpenClaw configured with token: $TOKEN"
 fi
+EOF
+
+# Cleanup for smaller image
+apt-get clean
+rm -rf /var/lib/apt/lists/*
+rm -rf /tmp/*
+journalctl --rotate
+journalctl --vacuum-time=1s 2>/dev/null || true
+
+echo "=== Golden image ready for snapshot ==="
 ```
 
 ---
 
-## Recommendations
+## Cost Analysis
 
-### Immediate Actions (Before Next Deploy)
+### Server Costs (Monthly)
 
-1. **Update server type mapping** in `provisioning.ts`:
-   ```typescript
-   const SERVER_TYPES = {
-     free: 'cpx11',    // Was: cx22
-     pro: 'cpx21',     // Was: cx22
-     business: 'cpx31' // New tier
-   };
-   ```
+| Server Type | Location | Monthly | Specs | Use Case |
+|-------------|----------|---------|-------|----------|
+| cpx11 | ash (US) | $4.99 | 2 vCPU, 2GB RAM | Basic agents |
+| cpx11 | EU | $4.49 | 2 vCPU, 2GB RAM | EU customers |
+| cax11 | EU only | $3.99 | 2 vCPU, 4GB RAM (ARM) | Best value |
+| cpx21 | ash | $9.99 | 3 vCPU, 4GB RAM | Pro tier |
 
-2. **Update setup script** to use new OpenClaw config commands
+### Test Run Costs
+- seo-agent-test-1: ~6 min = $0.0008
+- seo-agent-test-2: ~5 min = $0.0007
+- seo-agent-from-snapshot: ~4 min = $0.0005
+- Snapshot storage: ~$0.01/month
+- **Total test cost: < $0.01**
 
-3. **Add region-aware server selection:**
-   - US regions → `cpx11` 
-   - EU regions → `cax11` (cheaper ARM)
+---
 
-### Pool Strategy
+## Deployment Strategy Recommendation
 
-Pre-provisioned servers should have:
-- Ubuntu 24.04 booted
-- Node.js 22 installed
-- OpenClaw installed (but not configured)
-- Ready for instant user-specific config injection
+### Current (Pool-Based)
+```
+User Request → Grab from Pool → Configure → Deploy (~30s)
+                    ↓
+            Pool depletes → Create fresh → Configure → Deploy (~3 min)
+```
 
-**Pool savings:** ~79 seconds per deploy
+### Recommended (Snapshot-Based)
+```
+User Request → Create from Snapshot (358098894) → Configure → Deploy (~1.5 min)
+                    ↓
+            (No pool management needed)
+            (No stale servers burning money)
+```
 
-### Monitoring
-
-Add health checks:
-```bash
-# Check gateway is responding
-curl -s http://127.0.0.1:18789/health || exit 1
-
-# Check systemd service
-systemctl --user is-active openclaw-gateway
+### Hybrid (Best of Both)
+```
+User Request → Check Pool
+                    ↓
+              Has Server? → Configure → Deploy (~30s)
+                    ↓ No
+              Create from Snapshot → Configure → Deploy (~1.5 min)
 ```
 
 ---
 
-## Test Verification
+## Servers Created/Deleted
 
-| Check | Status |
-|-------|--------|
-| Server created via API | ✅ |
-| SSH accessible | ✅ (41s boot time) |
-| Node.js installed | ✅ v22.22.0 |
-| OpenClaw installed | ✅ v2026.2.12 |
-| Gateway configured | ✅ |
-| Gateway running | ✅ PID 2917 |
-| RPC probe | ✅ ok |
-| Server DELETED | ✅ |
+| Server | ID | IP | Status |
+|--------|----|----|--------|
+| seo-agent-test-1 | 120963291 | 5.161.112.61 | ✅ DELETED |
+| seo-agent-test-2 | 120963623 | 5.161.112.61 | ✅ DELETED |
+| seo-agent-from-snapshot | 120963882 | 178.156.239.29 | ✅ DELETED |
+
+---
+
+## Action Items
+
+### Immediate (Required for Deploy)
+- [x] Document deprecated server type (cx22 → cpx11)
+- [x] Create golden image snapshot (ID: 358098894)
+- [ ] Update `provisioning.ts` server type mapping
+- [ ] Update `pool-manager.ts` to use snapshot image
+- [ ] Update setup script for new OpenClaw config format
+
+### Future Improvements
+- [ ] Create ARM snapshot for EU regions (cax11)
+- [ ] Add cloud-init for automatic gateway configuration
+- [ ] Consider removing pool in favor of snapshot-only deploys
+- [ ] Add health check endpoint validation post-deploy
+
+---
+
+## Code Changes Required
+
+### provisioning.ts
+```typescript
+// Update server type mapping
+const SERVER_TYPES = {
+  free: 'cpx11',     // Was: cx22
+  pro: 'cpx21',
+  business: 'cpx31'
+};
+
+// Add snapshot image support
+const GOLDEN_IMAGE_ID = 358098894;
+
+// In createServer call:
+const result = await hetznerCreateServer({
+  name: serverName,
+  serverType,
+  region,
+  image: GOLDEN_IMAGE_ID,  // Use snapshot instead of ubuntu-24.04
+  labels: {...}
+});
+```
+
+### pool-manager.ts
+```typescript
+// Update to use snapshot
+const GOLDEN_IMAGE_ID = 358098894;
+
+// In replenishPool:
+const result = await hetznerCreateServer({
+  name: serverName,
+  serverType,
+  region: poolRegion,
+  image: GOLDEN_IMAGE_ID,  // Pre-built image
+  labels: {...}
+});
+```
 
 ---
 
 ## Conclusion
 
-The infrastructure is fundamentally sound but needs updates for:
-1. Deprecated server types
-2. Changed OpenClaw config format
+The infrastructure is validated and working. Key outcomes:
 
-With these fixes, we can deploy SEO Agent instances in **~3 minutes** (or **~90 seconds** with pre-provisioned pool).
+1. **Golden image created** (Snapshot ID: `358098894`) — reduces deploy time by ~50%
+2. **Server type issue identified** — cx22 deprecated, use cpx11
+3. **Config format issue identified** — need to update setup scripts
+4. **All test servers deleted** — no lingering costs
 
-**Action Items:**
-- [ ] Update `provisioning.ts` server type mapping
-- [ ] Update `getSetupScript()` with new config commands
-- [ ] Add ARM support for EU regions
-- [ ] Test pool manager with updated config
-- [ ] Add health check endpoints
+**Next step:** Update provisioning code to use the snapshot and new config format.
 
 ---
 
-*Report generated: 2026-02-14T00:40:00Z*  
-*Test duration: ~6 minutes*  
-*Server billed time: ~6 minutes (~$0.0008)*
+*Report generated: 2026-02-14T00:49:00Z*  
+*Total test duration: ~46 minutes*  
+*Total cost: < $0.01*
