@@ -33,7 +33,7 @@ SERVER_TYPE="cpx11"
 LOCATION="ash"
 SSH_KEY_ID="107057789"
 SSH_KEY="$HOME/.ssh/id_rsa_hetzner"
-HETZNER_TOKEN="${HETZNER_API_TOKEN:-0gXWtj8abFRHXWCk4zY732zDtSpAq8irt1oq0VJu5oZdt7umLtoO9Gjb7YT6TzNb}"
+HETZNER_TOKEN="${HETZNER_API_TOKEN:?ERROR: Set HETZNER_API_TOKEN env var}"
 GW_TOKEN="gw-$(head -c 16 /dev/urandom | xxd -p)"
 SSH_OPTS="-i $SSH_KEY -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
 
@@ -138,21 +138,32 @@ print(json.dumps({
 }, indent=2))
 ")
 
-# Single SSH: write all files + set permissions + create workspace
-# Auth profiles MUST go in agents/<id>/agent/ directory (not agents/<id>/)
+# Write config files to temp dir, then scp them over.
+# This avoids secrets appearing in shell command line / ps aux.
+TMPDIR_DEPLOY=$(mktemp -d)
+trap "rm -rf $TMPDIR_DEPLOY" EXIT
+
+echo "$CONFIG_JSON" > "$TMPDIR_DEPLOY/openclaw.json"
+echo "$AUTH_JSON" > "$TMPDIR_DEPLOY/auth-profiles.json"
+printf "TELEGRAM_BOT_TOKEN=%s\n" "$TELEGRAM_TOKEN" > "$TMPDIR_DEPLOY/.env"
+
+# Create directories on remote
 ssh $SSH_OPTS "root@$SERVER_IP" "
 mkdir -p /root/.openclaw/agents/main/agent /root/workspace
 chmod 700 /root/.openclaw
-cat > /root/.openclaw/openclaw.json << 'EOCFG'
-$CONFIG_JSON
-EOCFG
-cat > /root/.openclaw/agents/main/agent/auth-profiles.json << 'EOAUTH'
-$AUTH_JSON
-EOAUTH
-chmod 600 /root/.openclaw/agents/main/agent/auth-profiles.json
-printf 'TELEGRAM_BOT_TOKEN=$TELEGRAM_TOKEN\n' > /root/.openclaw/.env
-chmod 600 /root/.openclaw/.env
+"
+
+# Copy secret files via scp (not shell expansion)
+SCP_OPTS="-i $SSH_KEY -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o LogLevel=ERROR"
+scp $SCP_OPTS "$TMPDIR_DEPLOY/openclaw.json" "root@$SERVER_IP:/root/.openclaw/openclaw.json"
+scp $SCP_OPTS "$TMPDIR_DEPLOY/auth-profiles.json" "root@$SERVER_IP:/root/.openclaw/agents/main/agent/auth-profiles.json"
+scp $SCP_OPTS "$TMPDIR_DEPLOY/.env" "root@$SERVER_IP:/root/.openclaw/.env"
+
+# Set permissions
+ssh $SSH_OPTS "root@$SERVER_IP" "
 chmod 600 /root/.openclaw/openclaw.json
+chmod 600 /root/.openclaw/agents/main/agent/auth-profiles.json
+chmod 600 /root/.openclaw/.env
 echo DONE
 "
 
@@ -165,8 +176,16 @@ echo -e "${YELLOW}🚀 Installing & starting gateway...${NC}"
 ssh $SSH_OPTS "root@$SERVER_IP" "
 openclaw gateway install 2>&1
 echo INSTALLED
+sleep 3
+if systemctl --user is-active openclaw-gateway >/dev/null 2>&1; then
+  echo GATEWAY_RUNNING
+else
+  echo 'GATEWAY FAILED TO START'
+  journalctl --user -u openclaw-gateway --no-pager -n 20 2>&1
+  exit 1
+fi
 "
-log_step "gateway_installed"
+log_step "gateway_installed_and_verified"
 
 # === Step 5: Wait for Telegram to connect + verify bot responds ===
 echo -e "${YELLOW}🔍 Waiting for Telegram...${NC}"
@@ -199,6 +218,10 @@ if [[ "$TG_OK" == "true" ]]; then
   WEBHOOK_INFO=$(curl -sf "https://api.telegram.org/bot${TELEGRAM_TOKEN}/getWebhookInfo" 2>/dev/null || echo "")
   PENDING=$(echo "$WEBHOOK_INFO" | python3 -c "import json,sys; print(json.load(sys.stdin)['result'].get('pending_update_count', 'unknown'))" 2>/dev/null || echo "unknown")
   echo -e "  Pending updates: ${CYAN}${PENDING}${NC}"
+  if [[ "$PENDING" =~ ^[0-9]+$ ]] && [[ "$PENDING" -gt 5 ]]; then
+    echo -e "  ${YELLOW}⚠️  $PENDING updates stuck in queue — bot may not be processing${NC}"
+    BOT_LIVE=false
+  fi
 fi
 
 # === Summary ===
@@ -247,6 +270,7 @@ echo ""
 echo -e "  SSH:    ssh -i $SSH_KEY root@$SERVER_IP"
 echo -e "  Logs:   ssh -i $SSH_KEY root@$SERVER_IP 'journalctl --user -u openclaw-gateway -f'"
 echo -e "  Status: ssh -i $SSH_KEY root@$SERVER_IP 'openclaw status'"
+echo -e "  ${RED}Destroy: curl -sf -X DELETE -H 'Authorization: Bearer \$HETZNER_API_TOKEN' https://api.hetzner.cloud/v1/servers/$SERVER_ID${NC}"
 echo ""
 echo "---TIMING_JSON---"
 python3 -c "
