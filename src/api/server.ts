@@ -26,14 +26,18 @@ import {
   getAuditHistory,
   logProvisioningEvent,
   logEvent,
-  type Plan,
+  getDeploymentByServerId,
+  updateDeploymentState,
+  listDeploymentsByState,
 } from "../db/queries.js";
+import type { Plan, Deployment } from "../db/queries.js";
 import { provisionCustomer } from "../provisioning/provision.js";
 import { deprovisionCustomer } from "../provisioning/deprovision.js";
 import { updateAuditCronSchedule } from "../provisioning/cron.js";
 import { redactApiKeys, safeLog } from "../provisioning/security.js";
 import { deployBot, destroyBot } from "../provisioning/deploy.js";
-import { getServer, listServers, checkServerLimit } from "../provisioning/hetzner.js";
+import { getServer, deleteServer, listServers, checkServerLimit } from "../provisioning/hetzner.js";
+import { startReaper } from "../provisioning/reaper.js";
 import { apiKeyAuth } from "./middleware/auth.js";
 
 // ─── App Setup ───────────────────────────────────────────────────
@@ -506,6 +510,127 @@ api.post("/deploy", async (c) => {
   }
 });
 
+// ─── List Deployed Servers ───────────────────────────────────────
+
+api.get("/deploy", async (c) => {
+  try {
+    const servers = await listServers();
+    return c.json({
+      servers: servers.map((s) => ({
+        id: s.id,
+        name: s.name,
+        status: s.status,
+        ip: s.public_net.ipv4.ip,
+        type: s.server_type.name,
+        location: s.datacenter.location.name,
+        created: s.created,
+      })),
+      total: servers.length,
+    });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    return c.json({ error: redactApiKeys(message) }, 500);
+  }
+});
+
+// ─── Stale Deployments ───────────────────────────────────────────
+
+api.get("/deploy/stale", (c) => {
+  const deployments = listDeploymentsByState(
+    db,
+    "creating",
+    "initializing",
+    "deploy_failed",
+    "deploy_timeout",
+  );
+
+  const now = Date.now();
+  const results = deployments.map((d) => ({
+    id: d.id,
+    server_id: d.server_id,
+    server_name: d.server_name,
+    state: d.state,
+    bot_name: d.bot_name,
+    site_url: d.site_url,
+    created_at: d.created_at,
+    timeout_at: d.timeout_at,
+    age_seconds: Math.round((now - new Date(d.created_at).getTime()) / 1000),
+  }));
+
+  return c.json({ deployments: results, total: results.length });
+});
+
+// ─── Cleanup Deployments ─────────────────────────────────────────
+
+api.post("/deploy/cleanup", async (c) => {
+  try {
+    let force = false;
+    try {
+      const body = await c.req.json<{ force?: boolean }>();
+      force = body?.force === true;
+    } catch {
+      // No body or invalid JSON — default to non-force
+    }
+
+    const now = new Date();
+    const targetStates: string[] = ["deploy_timeout", "deploy_failed"];
+    if (force) {
+      targetStates.push("creating", "initializing");
+    }
+
+    const deployments = listDeploymentsByState(db, ...targetStates);
+    let destroyed = 0;
+    const details: Array<{ id: string; server_id: number; server_name: string; result: string }> = [];
+
+    for (const deploy of deployments) {
+      // For force mode with creating/initializing, only clean up if past timeout
+      if (
+        (deploy.state === "creating" || deploy.state === "initializing") &&
+        new Date(deploy.timeout_at) >= now
+      ) {
+        continue; // Not past timeout yet, skip
+      }
+
+      try {
+        await deleteServer(deploy.server_id);
+        updateDeploymentState(db, deploy.id, "destroyed");
+        destroyed++;
+        details.push({
+          id: deploy.id,
+          server_id: deploy.server_id,
+          server_name: deploy.server_name,
+          result: "destroyed",
+        });
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        // If server is already gone (404), mark as destroyed
+        if (errMsg.includes("404")) {
+          updateDeploymentState(db, deploy.id, "destroyed");
+          destroyed++;
+          details.push({
+            id: deploy.id,
+            server_id: deploy.server_id,
+            server_name: deploy.server_name,
+            result: "already_gone",
+          });
+        } else {
+          details.push({
+            id: deploy.id,
+            server_id: deploy.server_id,
+            server_name: deploy.server_name,
+            result: `error: ${redactApiKeys(errMsg)}`,
+          });
+        }
+      }
+    }
+
+    return c.json({ destroyed, details });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    return c.json({ error: redactApiKeys(message) }, 500);
+  }
+});
+
 // ─── Verify Deploy ───────────────────────────────────────────────
 
 api.get("/deploy/:serverId/verify", async (c) => {
@@ -520,13 +645,29 @@ api.get("/deploy/:serverId/verify", async (c) => {
       return c.json({ error: "Server not found" }, 404);
     }
 
-    // Check server status only — no secrets needed from caller
+    // Check deployment record for timeout detection
+    const deployment = getDeploymentByServerId(db, serverId);
+    let deployState: string | null = deployment?.state ?? null;
+    let timeoutAt: string | null = deployment?.timeout_at ?? null;
+
+    // If deployment is still creating/initializing but timeout has passed, mark as timed out
+    if (
+      deployment &&
+      (deployment.state === "creating" || deployment.state === "initializing") &&
+      new Date(deployment.timeout_at) < new Date()
+    ) {
+      updateDeploymentState(db, deployment.id, "deploy_timeout");
+      deployState = "deploy_timeout";
+    }
+
     return c.json({
       server_id: server.id,
       server_name: server.name,
       server_status: server.status,
       server_ip: server.public_net.ipv4.ip,
       ready: server.status === "running",
+      deploy_state: deployState,
+      timeout_at: timeoutAt,
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -551,29 +692,6 @@ api.delete("/deploy/:serverId", async (c) => {
   }
 });
 
-// ─── List Deployed Servers ───────────────────────────────────────
-
-api.get("/deploy", async (c) => {
-  try {
-    const servers = await listServers();
-    return c.json({
-      servers: servers.map((s) => ({
-        id: s.id,
-        name: s.name,
-        status: s.status,
-        ip: s.public_net.ipv4.ip,
-        type: s.server_type.name,
-        location: s.datacenter.location.name,
-        created: s.created,
-      })),
-      total: servers.length,
-    });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : "Unknown error";
-    return c.json({ error: redactApiKeys(message) }, 500);
-  }
-});
-
 // ─── Mount Routes ────────────────────────────────────────────────
 
 app.route("/api", api);
@@ -585,6 +703,7 @@ export { app };
 const port = parseInt(process.env["SEO_SAAS_PORT"] ?? "4100", 10);
 
 if (import.meta.main) {
+  startReaper();
   console.log(`🦐 SEO Agent SaaS API starting on port ${port}...`);
   Bun.serve({
     fetch: app.fetch,

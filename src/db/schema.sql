@@ -81,6 +81,34 @@ CREATE TABLE IF NOT EXISTS events (
   created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
 
+-- Deployment tracking (server lifecycle + reaper)
+CREATE TABLE IF NOT EXISTS deployments (
+  id TEXT PRIMARY KEY,              -- deployId (8-char UUID prefix)
+  server_id INTEGER UNIQUE,
+  server_name TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'creating',  -- creating/initializing/deploy_success/deploy_failed/deploy_timeout/destroyed
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  timeout_at TEXT NOT NULL,         -- when to auto-cleanup (created_at + 5 min)
+  bot_name TEXT,
+  site_url TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_deployments_state ON deployments(state);
+CREATE INDEX IF NOT EXISTS idx_deployments_server ON deployments(server_id);
+
+-- Deploy tracking (for Hetzner bot deployments)
+CREATE TABLE IF NOT EXISTS deployments (
+  id TEXT PRIMARY KEY,              -- deployId (8-char UUID prefix)
+  server_id INTEGER UNIQUE,
+  server_name TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'creating',  -- creating/initializing/deploy_success/deploy_failed/deploy_timeout/destroyed
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+  timeout_at TEXT NOT NULL,         -- when to auto-cleanup (created_at + 5 min)
+  bot_name TEXT,
+  site_url TEXT
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_customers_status ON customers(status);
 CREATE INDEX IF NOT EXISTS idx_customers_plan ON customers(plan);
@@ -89,3 +117,5 @@ CREATE INDEX IF NOT EXISTS idx_audit_history_customer ON audit_history(customer_
 CREATE INDEX IF NOT EXISTS idx_usage_log_customer_date ON usage_log(customer_id, date);
 CREATE INDEX IF NOT EXISTS idx_provisioning_log_customer ON provisioning_log(customer_id);
 CREATE INDEX IF NOT EXISTS idx_events_customer ON events(customer_id);
+CREATE INDEX IF NOT EXISTS idx_deployments_state ON deployments(state);
+CREATE INDEX IF NOT EXISTS idx_deployments_server ON deployments(server_id);

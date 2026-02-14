@@ -393,3 +393,117 @@ export function logEvent(
 
   stmt.run(customerId, eventType, eventData ? JSON.stringify(eventData) : null);
 }
+
+// ─── Deployment Tracking ────────────────────────────────────────
+
+export interface Deployment {
+  id: string;
+  server_id: number;
+  server_name: string;
+  state: string;
+  created_at: string;
+  updated_at: string;
+  timeout_at: string;
+  bot_name: string | null;
+  site_url: string | null;
+}
+
+export interface CreateDeploymentInput {
+  id: string;
+  serverId: number;
+  serverName: string;
+  state?: string;
+  timeoutAt: string;
+  botName?: string;
+  siteUrl?: string;
+}
+
+export function insertDeployment(
+  db: Database,
+  input: CreateDeploymentInput,
+): Deployment {
+  const stmt = db.prepare(`
+    INSERT INTO deployments (id, server_id, server_name, state, timeout_at, bot_name, site_url)
+    VALUES ($id, $server_id, $server_name, $state, $timeout_at, $bot_name, $site_url)
+  `);
+
+  stmt.run({
+    $id: input.id,
+    $server_id: input.serverId,
+    $server_name: input.serverName,
+    $state: input.state ?? 'creating',
+    $timeout_at: input.timeoutAt,
+    $bot_name: input.botName ?? null,
+    $site_url: input.siteUrl ?? null,
+  });
+
+  const deployment = getDeploymentById(db, input.id);
+  if (!deployment) {
+    throw new Error(`Failed to create deployment ${input.id}`);
+  }
+  return deployment;
+}
+
+export function updateDeploymentState(
+  db: Database,
+  id: string,
+  state: string,
+): Deployment {
+  const stmt = db.prepare(`
+    UPDATE deployments SET state = ?, updated_at = datetime('now')
+    WHERE id = ?
+  `);
+  
+  const result = stmt.run(state, id);
+  if (result.changes === 0) {
+    throw new Error(`Deployment ${id} not found`);
+  }
+
+  const deployment = getDeploymentById(db, id);
+  if (!deployment) throw new Error(`Deployment ${id} disappeared after update`);
+  return deployment;
+}
+
+export function getDeploymentByServerId(
+  db: Database,
+  serverId: number,
+): Deployment | null {
+  const stmt = db.prepare("SELECT * FROM deployments WHERE server_id = ?");
+  return (stmt.get(serverId) as Deployment | undefined) ?? null;
+}
+
+export function getDeploymentById(
+  db: Database,
+  id: string,
+): Deployment | null {
+  const stmt = db.prepare("SELECT * FROM deployments WHERE id = ?");
+  return (stmt.get(id) as Deployment | undefined) ?? null;
+}
+
+export function listStaleDeployments(
+  db: Database,
+): Deployment[] {
+  const stmt = db.prepare(`
+    SELECT * FROM deployments
+    WHERE state IN ('creating', 'initializing')
+      AND timeout_at < datetime('now')
+      AND updated_at < datetime('now', '-30 seconds')
+    ORDER BY created_at ASC
+  `);
+  return stmt.all() as Deployment[];
+}
+
+export function listDeploymentsByState(
+  db: Database,
+  ...states: string[]
+): Deployment[] {
+  if (states.length === 0) return [];
+  
+  const placeholders = states.map(() => '?').join(',');
+  const stmt = db.prepare(`
+    SELECT * FROM deployments
+    WHERE state IN (${placeholders})
+    ORDER BY created_at DESC
+  `);
+  return stmt.all(...states) as Deployment[];
+}

@@ -18,6 +18,12 @@ import {
   type HetznerServer,
 } from "./hetzner.js";
 import { safeLog, isValidKeyFormat } from "./security.js";
+import { getDb } from "../db/db.js";
+import {
+  insertDeployment,
+  updateDeploymentState,
+  getDeploymentByServerId,
+} from "../db/queries.js";
 
 // ─── Input Validation ────────────────────────────────────────────
 
@@ -248,6 +254,24 @@ export async function deployBot(input: DeployInput): Promise<DeployResult> {
     const ip = server.public_net.ipv4.ip;
     safeLog.info(`[deploy:${deployId}] Server created: ID=${server.id}, IP=${ip}, status=${server.status}`);
 
+    // Track deployment in DB
+    try {
+      const db = getDb();
+      const timeoutAt = new Date(Date.now() + 300_000).toISOString(); // 5 min
+      insertDeployment(db, {
+        id: deployId,
+        serverId: server.id,
+        serverName: server.name,
+        state: "initializing",
+        timeoutAt,
+        botName,
+        siteUrl,
+      });
+    } catch (dbErr) {
+      safeLog.error(`[deploy:${deployId}] Failed to record deployment in DB: ${dbErr}`);
+      // Non-fatal — server is created, don't fail the deploy
+    }
+
     return {
       deployId,
       serverId: server.id,
@@ -263,6 +287,14 @@ export async function deployBot(input: DeployInput): Promise<DeployResult> {
     if (server) {
       safeLog.error(`[deploy:${deployId}] Cleaning up orphaned server ${server.id} after post-creation failure`);
       await deleteServer(server.id).catch(() => {});
+
+      // Mark deployment as destroyed if we recorded it
+      try {
+        const db = getDb();
+        updateDeploymentState(db, deployId, "destroyed");
+      } catch {
+        // Best-effort DB update
+      }
     }
     throw err;
   }
@@ -310,4 +342,15 @@ export async function destroyBot(serverId: number): Promise<void> {
   safeLog.info(`Destroying server ${serverId}`);
   await deleteServer(serverId);
   safeLog.info(`Server ${serverId} destroyed`);
+
+  // Update deployment state if record exists
+  try {
+    const db = getDb();
+    const deployment = getDeploymentByServerId(db, serverId);
+    if (deployment) {
+      updateDeploymentState(db, deployment.id, "destroyed");
+    }
+  } catch (dbErr) {
+    safeLog.error(`Failed to update deployment state for server ${serverId}: ${dbErr}`);
+  }
 }
