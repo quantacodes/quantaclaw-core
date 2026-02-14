@@ -47,7 +47,7 @@ SITE_URL="${5:-}"
 [[ -z "$ANTHROPIC_KEY" ]] && { echo -e "${RED}ERROR: No Anthropic API key. Pass as arg3 or set ANTHROPIC_API_KEY${NC}"; exit 1; }
 
 # === Config ===
-SNAPSHOT_ID="${SNAPSHOT_ID:-358244088}"  # Override with env var for new snapshots
+SNAPSHOT_ID="${SNAPSHOT_ID:-358244415}"  # v4: gold with SOUL.md/AGENTS.md templates, hardened
 SERVER_TYPE="cpx11"
 LOCATION="ash"
 SSH_KEY_ID="107057789"
