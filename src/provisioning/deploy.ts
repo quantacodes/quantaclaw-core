@@ -143,7 +143,7 @@ SITE_URL=$(echo '${siteUrlB64}' | base64 -d)
 # Use python3 for template replacement (no sed injection risk)
 python3 -c "
 import sys, pathlib
-for fpath in ['/root/workspace/SOUL.md', '/root/workspace/AGENTS.md']:
+for fpath in ['/root/workspace/SOUL.md', '/root/workspace/AGENTS.md', '/root/workspace/TOOLS.md', '/root/workspace/HEARTBEAT.md']:
     p = pathlib.Path(fpath)
     if p.exists():
         txt = p.read_text()
@@ -153,7 +153,11 @@ for fpath in ['/root/workspace/SOUL.md', '/root/workspace/AGENTS.md']:
         p.write_text(txt)
 " "$BOT_NAME" "$SITE_URL"
 unset BOT_NAME SITE_URL
-echo "[$(date -u)] SOUL.md + AGENTS.md customized"
+echo "[$(date -u)] SOUL.md + AGENTS.md + TOOLS.md + HEARTBEAT.md customized"
+
+# Step 2.55: Create data directories for audit storage
+mkdir -p /root/workspace/data/reports
+echo "[$(date -u)] Data directories created"
 
 # Step 2.6: Write seomcp.dev API key for SEO tool access
 SEOMCP_KEY_B64='${seomcpKeyB64}'
