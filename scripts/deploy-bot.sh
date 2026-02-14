@@ -28,7 +28,7 @@ ANTHROPIC_KEY="${3:-${ANTHROPIC_API_KEY:-}}"
 [[ -z "$ANTHROPIC_KEY" ]] && { echo -e "${RED}ERROR: No Anthropic API key. Pass as arg3 or set ANTHROPIC_API_KEY${NC}"; exit 1; }
 
 # === Config ===
-SNAPSHOT_ID="358196107"  # v2: no auto-start gateway
+SNAPSHOT_ID="358244088"  # v3: no creds, no config, apt-daily disabled
 SERVER_TYPE="cpx11"
 LOCATION="ash"
 SSH_KEY_ID="107057789"
