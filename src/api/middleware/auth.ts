@@ -7,13 +7,13 @@
 
 import type { Context, Next } from "hono";
 
-const API_KEY = process.env["SEO_SAAS_API_KEY"] ?? "dev-api-key";
-
 /**
  * API key authentication middleware.
  * Expects: Authorization: Bearer <api-key>
+ * Reads API key lazily from env (supports test overrides).
  */
 export async function apiKeyAuth(c: Context, next: Next) {
+  const apiKey = process.env["SEO_SAAS_API_KEY"] ?? "dev-api-key";
   const authHeader = c.req.header("Authorization");
 
   if (!authHeader) {
@@ -22,7 +22,7 @@ export async function apiKeyAuth(c: Context, next: Next) {
 
   const token = authHeader.replace("Bearer ", "").trim();
 
-  if (token !== API_KEY) {
+  if (token !== apiKey) {
     return c.json({ error: "Invalid API key" }, 403);
   }
 
