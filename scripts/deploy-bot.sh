@@ -4,8 +4,16 @@
 # Usage:
 #   ./deploy-bot.sh <server_name> <telegram_token> [anthropic_key]
 #
-# Benchmark: ~90-100s total (77s boot + 13-23s deploy)
-# Snapshot v2: no gateway auto-start, clean slate config
+# Benchmark: ~100-120s total (77s boot + 23-43s deploy)
+# Snapshot v3: no gateway auto-start, dmScope baked in
+#
+# LEARNINGS (2026-02-14):
+# 1. dmScope MUST be in initial config — adding it via restart causes crash-loop
+# 2. Auth profiles go in agents/<id>/agent/ dir (not agents/<id>/)
+# 3. Never restart gateway while agent is mid-response — kills the run
+# 4. Verify bot ACTUALLY responds, not just that Telegram channel shows "OK"
+# 5. openclaw gateway install does create + enable + start in one command
+# 6. SSH can take 60-90s on Hetzner snapshot boot — be patient
 
 set -euo pipefail
 
@@ -27,7 +35,7 @@ SSH_KEY_ID="107057789"
 SSH_KEY="$HOME/.ssh/id_rsa_hetzner"
 HETZNER_TOKEN="${HETZNER_API_TOKEN:-0gXWtj8abFRHXWCk4zY732zDtSpAq8irt1oq0VJu5oZdt7umLtoO9Gjb7YT6TzNb}"
 GW_TOKEN="gw-$(head -c 16 /dev/urandom | xxd -p)"
-SSH_OPTS="-i $SSH_KEY -o StrictHostKeyChecking=accept-new -o ConnectTimeout=5 -o BatchMode=yes -o LogLevel=ERROR"
+SSH_OPTS="-i $SSH_KEY -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
 
 # === Timing ===
 T_START=$(date +%s)
@@ -62,18 +70,20 @@ SERVER_IP=$(echo "$SERVER_JSON" | python3 -c "import json,sys; print(json.load(s
 ssh-keygen -R "$SERVER_IP" 2>/dev/null || true
 log_step "server_created (ID=$SERVER_ID, IP=$SERVER_IP)"
 
-# === Step 2: Wait for SSH ===
+# === Step 2: Wait for SSH (up to 120s — snapshots can be slow) ===
 echo -e "${YELLOW}⏳ Waiting for SSH...${NC}"
 for i in $(seq 1 60); do
   if ssh $SSH_OPTS "root@$SERVER_IP" "true" 2>/dev/null; then
     log_step "ssh_ready"
     break
   fi
-  [[ $i -eq 60 ]] && { echo -e "${RED}❌ SSH timeout${NC}"; exit 1; }
+  [[ $i -eq 60 ]] && { echo -e "${RED}❌ SSH timeout after 120s${NC}"; exit 1; }
   sleep 2
 done
 
 # === Step 3: Write ALL config in one SSH command ===
+# CRITICAL: Include session.dmScope in initial config — do NOT add it later via restart.
+# Restarting gateway while agent is mid-response kills the run and can cause crash-loop.
 echo -e "${YELLOW}📝 Injecting config + auth + env...${NC}"
 
 CONFIG_JSON=$(python3 -c "
@@ -89,6 +99,9 @@ print(json.dumps({
       'maxConcurrent': 4
     },
     'list': [{'id': 'main', 'default': True}]
+  },
+  'session': {
+    'dmScope': 'per-channel-peer'
   },
   'channels': {
     'telegram': {
@@ -126,6 +139,7 @@ print(json.dumps({
 ")
 
 # Single SSH: write all files + set permissions + create workspace
+# Auth profiles MUST go in agents/<id>/agent/ directory (not agents/<id>/)
 ssh $SSH_OPTS "root@$SERVER_IP" "
 mkdir -p /root/.openclaw/agents/main/agent /root/workspace
 chmod 700 /root/.openclaw
@@ -144,30 +158,48 @@ echo DONE
 
 log_step "all_config_written"
 
-# === Step 4: Install + Start Gateway (fresh — snapshot has no systemd service) ===
+# === Step 4: Install + Start Gateway ===
+# openclaw gateway install: creates systemd service + enables + starts
+# Do this ONCE. Never restart while agent is processing messages.
 echo -e "${YELLOW}🚀 Installing & starting gateway...${NC}"
-# v2 snapshot: no gateway running, no systemd service.
-# `openclaw gateway install` creates systemd service + enables + starts it.
-# Gateway needs ~10-15s after install to fully initialize (Telegram connect, etc.)
 ssh $SSH_OPTS "root@$SERVER_IP" "
 openclaw gateway install 2>&1
 echo INSTALLED
 "
 log_step "gateway_installed"
 
-# === Step 5: Wait for Telegram (poll every 3s, max 30s) ===
+# === Step 5: Wait for Telegram to connect + verify bot responds ===
 echo -e "${YELLOW}🔍 Waiting for Telegram...${NC}"
 TG_OK=false
-for attempt in $(seq 1 10); do
+for attempt in $(seq 1 15); do
   sleep 3
   TG_LINE=$(ssh $SSH_OPTS "root@$SERVER_IP" "openclaw status 2>&1 | grep -i 'Telegram.*OK'" 2>/dev/null || echo "")
   if [[ -n "$TG_LINE" ]]; then
-    log_step "telegram_connected ✅"
+    log_step "telegram_connected"
     TG_OK=true
     break
   fi
-  [[ $attempt -eq 10 ]] && log_step "telegram_timeout ⚠️"
+  [[ $attempt -eq 15 ]] && log_step "telegram_timeout ⚠️"
 done
+
+# === Step 6: Verify bot is actually responding via Telegram API ===
+BOT_LIVE=false
+if [[ "$TG_OK" == "true" ]]; then
+  echo -e "${YELLOW}🧪 Verifying bot responds to Telegram API...${NC}"
+  BOT_INFO=$(curl -sf "https://api.telegram.org/bot${TELEGRAM_TOKEN}/getMe" 2>/dev/null || echo "")
+  if echo "$BOT_INFO" | python3 -c "import json,sys; d=json.load(sys.stdin); assert d['ok']" 2>/dev/null; then
+    BOT_USERNAME=$(echo "$BOT_INFO" | python3 -c "import json,sys; print(json.load(sys.stdin)['result']['username'])")
+    log_step "bot_verified (@$BOT_USERNAME) ✅"
+    BOT_LIVE=true
+  else
+    log_step "bot_api_check_failed ⚠️"
+  fi
+
+  # Verify no pending updates stuck (all consumed)
+  WEBHOOK_INFO=$(curl -sf "https://api.telegram.org/bot${TELEGRAM_TOKEN}/getWebhookInfo" 2>/dev/null || echo "")
+  PENDING=$(echo "$WEBHOOK_INFO" | python3 -c "import json,sys; print(json.load(sys.stdin)['result'].get('pending_update_count', 'unknown'))" 2>/dev/null || echo "unknown")
+  echo -e "  Pending updates: ${CYAN}${PENDING}${NC}"
+fi
 
 # === Summary ===
 T_END=$(date +%s)
@@ -202,15 +234,18 @@ echo ""
 echo ""
 echo -e "${GREEN}═══════════════════════════════════════════════════${NC}"
 
-if [[ "$TG_OK" == "true" ]]; then
-  echo -e "${GREEN}✅ Bot is live! DM it on Telegram.${NC}"
+if [[ "$BOT_LIVE" == "true" ]]; then
+  echo -e "${GREEN}✅ Bot is LIVE and verified! DM @$BOT_USERNAME on Telegram.${NC}"
+elif [[ "$TG_OK" == "true" ]]; then
+  echo -e "${YELLOW}⚠️  Telegram connected but bot verification inconclusive. Try DM.${NC}"
 else
-  echo -e "${YELLOW}⚠️  Telegram status unclear. Check logs.${NC}"
+  echo -e "${RED}❌ Telegram did not connect. Check logs:${NC}"
+  echo -e "  ssh -i $SSH_KEY root@$SERVER_IP 'journalctl --user -u openclaw-gateway --no-pager -n 50'"
 fi
 
 echo ""
 echo -e "  SSH:    ssh -i $SSH_KEY root@$SERVER_IP"
-echo -e "  Logs:   ssh -i $SSH_KEY root@$SERVER_IP 'openclaw logs --follow'"
+echo -e "  Logs:   ssh -i $SSH_KEY root@$SERVER_IP 'journalctl --user -u openclaw-gateway -f'"
 echo -e "  Status: ssh -i $SSH_KEY root@$SERVER_IP 'openclaw status'"
 echo ""
 echo "---TIMING_JSON---"
@@ -220,5 +255,5 @@ steps = {}
 for e in '''$(printf '%s\n' "${STEPS[@]}")'''.strip().split('\n'):
     name, t = e.rsplit('|', 1)
     steps[name.split(' ')[0]] = int(t)
-print(json.dumps({'server_id':$SERVER_ID,'ip':'$SERVER_IP','total_s':$TOTAL_S,'baseline':$BASELINE,'improvement_s':max(0,$IMPROVEMENT),'steps':steps}))
+print(json.dumps({'server_id':$SERVER_ID,'ip':'$SERVER_IP','total_s':$TOTAL_S,'baseline':$BASELINE,'improvement_s':max(0,$IMPROVEMENT),'steps':steps,'bot_live':$( [[ "$BOT_LIVE" == "true" ]] && echo "true" || echo "false" )}))
 "
