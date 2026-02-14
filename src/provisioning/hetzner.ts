@@ -14,7 +14,7 @@ const DEFAULTS = {
   serverType: process.env["HETZNER_SERVER_TYPE"] ?? "cpx11",
   location: process.env["HETZNER_LOCATION"] ?? "ash",
   sshKeyId: parseInt(process.env["HETZNER_SSH_KEY_ID"] ?? "107057789", 10),
-  snapshotId: parseInt(process.env["HETZNER_SNAPSHOT_ID"] ?? "358244415", 10),
+  snapshotId: parseInt(process.env["HETZNER_SNAPSHOT_ID"] ?? "358309854", 10),
 } as const;
 
 function getToken(): string {
