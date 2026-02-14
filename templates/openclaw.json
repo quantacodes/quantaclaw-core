@@ -1,0 +1,64 @@
+{
+  "meta": {
+    "lastTouchedVersion": "2026.2.4"
+  },
+  "auth": {
+    "profiles": {
+      "anthropic:tk": {
+        "provider": "anthropic",
+        "mode": "token"
+      }
+    }
+  },
+  "agents": {
+    "defaults": {
+      "model": {
+        "primary": "anthropic/claude-sonnet-4-20250514",
+        "fallbacks": []
+      },
+      "workspace": "/root/workspace",
+      "userTimezone": "UTC",
+      "thinkingDefault": "off",
+      "heartbeat": {
+        "every": "30m"
+      },
+      "maxConcurrent": 2,
+      "subagents": {
+        "maxConcurrent": 2,
+        "model": "anthropic/claude-sonnet-4-20250514"
+      }
+    },
+    "list": [
+      {
+        "id": "main",
+        "default": true,
+        "workspace": "/root/workspace"
+      }
+    ]
+  },
+  "channels": {
+    "telegram": {
+      "enabled": true,
+      "dmPolicy": "open"
+    }
+  },
+  "gateway": {
+    "port": 18789,
+    "mode": "local",
+    "bind": "loopback",
+    "auth": {
+      "mode": "none"
+    }
+  },
+  "tools": {},
+  "hooks": {
+    "internal": {
+      "enabled": true,
+      "entries": {
+        "boot-md": {
+          "enabled": true
+        }
+      }
+    }
+  }
+}
