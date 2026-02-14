@@ -183,7 +183,7 @@ fi
 # Step 5.5: Install gateway watchdog (auto-restart if crashed)
 cat > /etc/cron.d/openclaw-watchdog << 'WATCHDOG_EOF'
 # Check every 5 minutes, restart gateway if not running
-*/5 * * * * root export HOME=/root XDG_RUNTIME_DIR=/run/user/0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus; systemctl --user -M root@ is-active openclaw-gateway >/dev/null 2>&1 || systemctl --user -M root@ restart openclaw-gateway
+*/5 * * * * root export HOME=/root XDG_RUNTIME_DIR=/run/user/0 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus; /usr/bin/systemctl --user -M root@ is-active openclaw-gateway >/dev/null 2>&1 || /usr/bin/systemctl --user -M root@ restart openclaw-gateway
 WATCHDOG_EOF
 chmod 644 /etc/cron.d/openclaw-watchdog
 echo "[$(date -u)] gateway watchdog cron installed"
