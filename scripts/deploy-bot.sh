@@ -34,7 +34,6 @@ LOCATION="ash"
 SSH_KEY_ID="107057789"
 SSH_KEY="$HOME/.ssh/id_rsa_hetzner"
 HETZNER_TOKEN="${HETZNER_API_TOKEN:?ERROR: Set HETZNER_API_TOKEN env var}"
-GW_TOKEN="gw-$(head -c 16 /dev/urandom | xxd -p)"
 SSH_OPTS="-i $SSH_KEY -o StrictHostKeyChecking=accept-new -o ConnectTimeout=10 -o BatchMode=yes -o LogLevel=ERROR"
 
 # === Timing ===
@@ -88,6 +87,10 @@ echo -e "${YELLOW}📝 Injecting config + auth + env...${NC}"
 
 CONFIG_JSON=$(python3 -c "
 import json
+# NOTE: Do NOT include gateway.auth.token here.
+# openclaw gateway install generates its own token and stores it in the systemd env.
+# If we set a different token here, openclaw status/CLI gets token_mismatch
+# and triggers gateway restarts.
 print(json.dumps({
   'auth': {'profiles': {'anthropic:tk': {'provider': 'anthropic', 'mode': 'token'}}},
   'agents': {
@@ -112,14 +115,7 @@ print(json.dumps({
       'streamMode': 'partial'
     }
   },
-  'plugins': {'entries': {'telegram': {'enabled': True}}},
-  'gateway': {
-    'port': 18789,
-    'mode': 'local',
-    'bind': 'loopback',
-    'auth': {'mode': 'token', 'token': '$GW_TOKEN'},
-    'remote': {'url': 'ws://127.0.0.1:18789', 'token': '$GW_TOKEN'}
-  }
+  'plugins': {'entries': {'telegram': {'enabled': True}}}
 }, indent=2))
 ")
 
@@ -187,12 +183,14 @@ fi
 "
 log_step "gateway_installed_and_verified"
 
-# === Step 5: Wait for Telegram to connect + verify bot responds ===
+# === Step 5: Wait for Telegram to connect ===
+# CRITICAL: Do NOT use `openclaw status` here — it can cause token_mismatch
+# which triggers gateway restarts. Use journalctl to check Telegram started.
 echo -e "${YELLOW}🔍 Waiting for Telegram...${NC}"
 TG_OK=false
 for attempt in $(seq 1 15); do
   sleep 3
-  TG_LINE=$(ssh $SSH_OPTS "root@$SERVER_IP" "openclaw status 2>&1 | grep -i 'Telegram.*OK'" 2>/dev/null || echo "")
+  TG_LINE=$(ssh $SSH_OPTS "root@$SERVER_IP" "journalctl --user -u openclaw-gateway --no-pager --since '60 sec ago' 2>/dev/null | grep -i 'starting provider'" 2>/dev/null || echo "")
   if [[ -n "$TG_LINE" ]]; then
     log_step "telegram_connected"
     TG_OK=true
