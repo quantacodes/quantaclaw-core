@@ -520,3 +520,60 @@ export function listDeploymentsByState(
   `);
   return stmt.all(...states) as Deployment[];
 }
+
+// ─── Webhook Idempotency ────────────────────────────────────────
+
+export interface ProcessedEvent {
+  event_id: string;
+  event_name: string;
+  processed_at: string;
+  result: string | null;
+}
+
+/**
+ * Check if a webhook event has already been processed.
+ * Used for idempotency — prevents double-processing LS webhooks.
+ */
+export function isEventProcessed(
+  db: Database,
+  eventId: string,
+): boolean {
+  const stmt = db.prepare("SELECT 1 FROM processed_events WHERE event_id = ?");
+  const result = stmt.get(eventId);
+  return result !== undefined;
+}
+
+/**
+ * Record a webhook event as processed.
+ * Call this AFTER successfully processing the event.
+ */
+export function recordEventProcessed(
+  db: Database,
+  eventId: string,
+  eventName: string,
+  result?: string,
+): void {
+  const stmt = db.prepare(`
+    INSERT INTO processed_events (event_id, event_name, result)
+    VALUES (?, ?, ?)
+    ON CONFLICT(event_id) DO UPDATE SET
+      result = COALESCE(excluded.result, processed_events.result)
+  `);
+  
+  stmt.run(eventId, eventName, result ?? null);
+}
+
+/**
+ * Get recent processed events for debugging.
+ */
+export function getRecentProcessedEvents(
+  db: Database,
+  limit = 100,
+): ProcessedEvent[] {
+  const stmt = db.prepare(`
+    SELECT * FROM processed_events 
+    ORDER BY processed_at DESC 
+    LIMIT ?
+  `);
+  return stmt.all(limit) as ProcessedEvent[];
+}

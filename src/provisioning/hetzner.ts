@@ -1,201 +1,172 @@
 /**
- * Hetzner Cloud API client.
- *
- * Handles server lifecycle: create, get, delete, list.
- * Uses golden snapshot + user-data for zero-SSH provisioning.
+ * Hetzner VPS Deployment
  */
 
-const HETZNER_API = "https://api.hetzner.cloud/v1";
-const API_TIMEOUT_MS = 30_000;
+import type { D1Database } from '@cloudflare/workers-types';
+import {
+  insertDeployment,
+  updateDeploymentState,
+  getDeploymentById,
+} from '../db/queries-d1.js';
 
-// ─── Config ──────────────────────────────────────────────────────
-
-const DEFAULTS = {
-  serverType: process.env["HETZNER_SERVER_TYPE"] ?? "cpx11",
-  location: process.env["HETZNER_LOCATION"] ?? "ash",
-  sshKeyId: parseInt(process.env["HETZNER_SSH_KEY_ID"] ?? "107057789", 10),
-  snapshotId: parseInt(process.env["HETZNER_SNAPSHOT_ID"] ?? "358340977", 10),
-} as const;
-
-function getToken(): string {
-  const token = process.env["HETZNER_API_TOKEN"];
-  if (!token) throw new Error("HETZNER_API_TOKEN not set");
-  return token;
+export interface DeployInput {
+  agentId: string;
+  plan: string;
+  platform: string;
+  anthropicApiKey: string;
+  telegramBotToken: string;
+  model?: string;
 }
 
-function headers(): Record<string, string> {
-  return {
-    Authorization: `Bearer ${getToken()}`,
-    "Content-Type": "application/json",
-  };
+export interface DeployContext {
+  hetznerApiToken: string;
+  hetznerSnapshotId: string;
+  sshKeyId?: string;
 }
 
-// ─── Types ───────────────────────────────────────────────────────
-
-export interface HetznerServer {
-  id: number;
-  name: string;
-  status: string;
-  public_net: {
-    ipv4: { ip: string };
-    ipv6: { ip: string };
-  };
-  server_type: { name: string; description: string };
-  datacenter: { name: string; location: { name: string; city: string } };
-  image: { id: number; name: string } | null;
-  labels: Record<string, string>;
-  created: string;
+export interface DeployResult {
+  success: boolean;
+  deploymentId: string;
+  serverId: number;
+  serverName: string;
+  state: string;
+  ipv4?: string;
+  error?: string;
 }
 
-export interface CreateServerInput {
-  name: string;
-  userData: string;
-  serverType?: string;
-  location?: string;
-  snapshotId?: number;
-  sshKeyId?: number;
-  labels?: Record<string, string>;
+const SERVER_TYPES: Record<string, string> = {
+  'growth': 'cx21',
+  'pro': 'cx31',
+  'agency': 'cx41',
+  'enterprise': 'cx51',
+};
+
+const DEFAULT_MODEL = 'anthropic/claude-sonnet-4-20250514';
+
+export function getServerTypeForPlan(plan: string): string {
+  return SERVER_TYPES[plan.toLowerCase()] || 'cx21';
 }
 
-export interface CreateServerResult {
-  server: HetznerServer;
-}
-
-// ─── API Methods ─────────────────────────────────────────────────
-
-/**
- * Create a server from golden snapshot with user-data injection.
- */
-export async function createServer(
-  input: CreateServerInput,
-): Promise<CreateServerResult> {
-  const body = {
-    name: input.name,
-    server_type: input.serverType ?? DEFAULTS.serverType,
-    image: input.snapshotId ?? DEFAULTS.snapshotId,
-    location: input.location ?? DEFAULTS.location,
-    ssh_keys: [input.sshKeyId ?? DEFAULTS.sshKeyId],
-    start_after_create: true,
-    user_data: input.userData,
-    labels: input.labels ?? {
-      "managed-by": "seo-agent-saas",
-      "bot-name": input.name,
-    },
-  };
-
-  const res = await fetch(`${HETZNER_API}/servers`, {
-    method: "POST",
-    headers: headers(),
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(API_TIMEOUT_MS),
-  });
-
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ error: { message: res.statusText } }));
-    throw new Error(
-      `Hetzner create failed (${res.status}): ${(err as any)?.error?.message ?? JSON.stringify(err)}`,
-    );
+export async function deployToHetzner(
+  db: D1Database,
+  input: DeployInput,
+  ctx: DeployContext
+): Promise<DeployResult> {
+  const { hetznerApiToken, hetznerSnapshotId, sshKeyId } = ctx;
+  
+  if (!hetznerSnapshotId) {
+    throw new Error('HETZNER_SNAPSHOT_ID not configured');
   }
+  
+  const model = input.model || DEFAULT_MODEL;
+  const deploymentId = `dep-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+  const serverType = getServerTypeForPlan(input.plan);
+  const serverName = input.agentId.slice(0, 30);
 
-  const data = (await res.json()) as { server: HetznerServer; root_password: unknown };
-  // Intentionally discard root_password — we use SSH keys only
-  return { server: data.server };
-}
+  console.log(`[${deploymentId}] Deploy ${input.agentId}: ${input.plan} -> ${serverType}`);
 
-/**
- * Get a server by ID.
- */
-export async function getServer(serverId: number): Promise<HetznerServer | null> {
-  const res = await fetch(`${HETZNER_API}/servers/${serverId}`, {
-    headers: headers(),
-    signal: AbortSignal.timeout(API_TIMEOUT_MS),
-  });
+  try {
+    const userData = generateCloudInit(input, model);
 
-  if (res.status === 404) return null;
-  if (!res.ok) {
-    throw new Error(`Hetzner get server failed (${res.status})`);
-  }
-
-  const data = (await res.json()) as { server: HetznerServer };
-  return data.server;
-}
-
-/**
- * Find a server by name. Returns null if not found.
- */
-export async function findServerByName(name: string): Promise<HetznerServer | null> {
-  const res = await fetch(`${HETZNER_API}/servers?name=${encodeURIComponent(name)}`, {
-    headers: headers(),
-    signal: AbortSignal.timeout(API_TIMEOUT_MS),
-  });
-
-  if (!res.ok) {
-    throw new Error(`Hetzner list servers failed (${res.status})`);
-  }
-
-  const data = (await res.json()) as { servers: HetznerServer[] };
-  return data.servers[0] ?? null;
-}
-
-/**
- * Delete a server by ID.
- */
-export async function deleteServer(serverId: number): Promise<void> {
-  const res = await fetch(`${HETZNER_API}/servers/${serverId}`, {
-    method: "DELETE",
-    headers: headers(),
-    signal: AbortSignal.timeout(API_TIMEOUT_MS),
-  });
-
-  if (!res.ok && res.status !== 404) {
-    throw new Error(`Hetzner delete failed (${res.status})`);
-  }
-}
-
-/**
- * List all servers with pagination (handles >50 servers).
- * Optionally filtered by label selector.
- */
-export async function listServers(
-  labelSelector?: string,
-): Promise<HetznerServer[]> {
-  const all: HetznerServer[] = [];
-  let page = 1;
-
-  while (true) {
-    let url = `${HETZNER_API}/servers?per_page=50&page=${page}`;
-    if (labelSelector) {
-      url += `&label_selector=${encodeURIComponent(labelSelector)}`;
-    }
-
-    const res = await fetch(url, {
-      headers: headers(),
-      signal: AbortSignal.timeout(API_TIMEOUT_MS),
-    });
-    if (!res.ok) {
-      throw new Error(`Hetzner list failed (${res.status})`);
-    }
-
-    const data = (await res.json()) as {
-      servers: HetznerServer[];
-      meta: { pagination: { next_page: number | null } };
+    const requestBody: any = {
+      name: serverName,
+      server_type: serverType,
+      image: hetznerSnapshotId,
+      location: 'nbg1',
+      user_data: userData,
+      labels: {
+        managed_by: 'quantaclaw',
+        agent_id: input.agentId,
+        plan: input.plan,
+        model: model.replace(/[^a-z0-9-]/g, '-'),
+      },
     };
-    all.push(...data.servers);
 
-    if (!data.meta.pagination.next_page) break;
-    page = data.meta.pagination.next_page;
+    if (sshKeyId) requestBody.ssh_keys = [sshKeyId];
+
+    const createRes = await fetch('https://api.hetzner.cloud/v1/servers', {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${hetznerApiToken}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(requestBody),
+    });
+
+    if (!createRes.ok) {
+      throw new Error(`Create failed: ${await createRes.text()}`);
+    }
+
+    const createData = await createRes.json();
+    const serverId = createData.server.id;
+    const ipv4 = createData.server.public_net.ipv4?.ip;
+
+    await insertDeployment(db, {
+      id: deploymentId,
+      serverId,
+      serverName,
+      state: 'creating',
+      timeoutAt: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
+      botName: input.agentId,
+      siteUrl: '',
+      platform: input.platform,
+    });
+
+    await waitForServer(serverId, hetznerApiToken, deploymentId);
+    await updateDeploymentState(db, deploymentId, 'active');
+
+    return { success: true, deploymentId, serverId, serverName, state: 'active', ipv4 };
+
+  } catch (err: any) {
+    return { success: false, deploymentId, serverId: 0, serverName, state: 'failed', error: err.message };
   }
-
-  return all;
 }
 
-/** Max servers allowed (safety cap to prevent runaway billing) */
-const MAX_SERVERS = parseInt(process.env["HETZNER_MAX_SERVERS"] ?? "50", 10);
+function generateCloudInit(input: DeployInput, model: string): string {
+  return `#cloud-config
+write_files:
+  - path: /etc/quantaclaw/agent.env
+    content: |
+      AGENT_ID=${input.agentId}
+      ANTHROPIC_API_KEY=${input.anthropicApiKey}
+      TELEGRAM_BOT_TOKEN=${input.telegramBotToken}
+      PLAN=${input.plan}
+      MODEL=${model}
+    permissions: '0600'
 
-/**
- * Check if we're at the server limit.
- */
-export async function checkServerLimit(): Promise<{ ok: boolean; count: number; max: number }> {
-  const servers = await listServers("managed-by=seo-agent-saas");
-  return { ok: servers.length < MAX_SERVERS, count: servers.length, max: MAX_SERVERS };
+runcmd:
+  - systemctl enable quantaclaw-agent
+  - systemctl start quantaclaw-agent
+  - sleep 5
+  - curl -f http://localhost:3000/health || true
+`;
+}
+
+async function waitForServer(serverId: number, apiToken: string, deploymentId: string) {
+  for (let i = 0; i < 30; i++) {
+    const res = await fetch(`https://api.hetzner.cloud/v1/servers/${serverId}`, {
+      headers: { 'Authorization': `Bearer ${apiToken}` },
+    });
+    if (!res.ok) throw new Error('Status check failed');
+    
+    const data = await res.json();
+    if (data.server.status === 'running') return;
+    if (data.server.status === 'off') throw new Error('Server failed');
+    
+    await new Promise(r => setTimeout(r, 10000));
+  }
+  throw new Error('Timeout');
+}
+
+export async function deleteServer(db: D1Database, deploymentId: string, apiToken: string) {
+  const deployment = await getDeploymentById(db, deploymentId);
+  if (!deployment) throw new Error('Deployment not found');
+
+  await fetch(`https://api.hetzner.cloud/v1/servers/${deployment.server_id}`, {
+    method: 'DELETE',
+    headers: { 'Authorization': `Bearer ${apiToken}` },
+  });
+
+  await updateDeploymentState(db, deploymentId, 'deleted');
+  return true;
 }

@@ -1,42 +1,69 @@
-# SEO Agent SaaS
+# QuantaClaw Core
 
-**Autonomous SEO Agent as a Service**
+Simple VPS provisioning API. Black box - doesn't care what the agent does.
 
-Your SEO team member on Telegram. Runs 24/7, audits your site, monitors rankings, pushes indexing, alerts you on issues — all through chat.
+## What It Does
 
-## What We're Taking From Existing Projects
+1. Receives webhook/API call with customer credentials
+2. Provisions Hetzner VPS from golden snapshot  
+3. Injects customer credentials into env
+4. Tracks deployment in D1
 
-### From seo-mcp (Rust binary)
-- 37 SEO tools (GSC, GA4, PageSpeed, IndexNow, crawling, schema, site_audit, generate_report)
-- The binary itself — spawned per-request, config-driven
+## Customer Provides
 
-### From seomcp.dev SaaS
-- Cloud API architecture (Bun + Caddy + Hetzner)
-- User auth (Clerk)
-- API key management
-- Usage tracking + rate limiting
-- Google OAuth flow
-- Proxy spawning pattern
+| Field | Description |
+|-------|-------------|
+| `plan` | Pricing tier (affects VPS size) |
+| `anthropic_api_key` | Their Anthropic API key |
+| `telegram_bot_token` | Their BotFather token |
+| `model` | OpenClaw model (anthropic/xxx or openai/xxx) |
 
-### From QuantaClaw
-- Nothing (VPS-per-customer is overkill)
-- Maybe: health check patterns, dashboard UI components
+## API
 
-### New (to build)
-- Telegram bot (multi-tenant, single bot)
-- Agent orchestration layer (OpenClaw-based)
-- Per-customer: config, memory, cron schedules
-- Onboarding flow (site → Google auth → Telegram connect → agent starts)
-- Autonomous behavior: daily audits, indexing, monitoring, alerts
-- Customer dashboard (what the agent is doing, reports, settings)
+```bash
+POST /api/provision
+Authorization: Bearer $API_KEY
 
-## Architecture
-Hybrid: shared compute, isolated data per customer.
-- Single OpenClaw-based agent engine
-- Per-customer config/memory/crons
-- seo-mcp binary for tool execution
-- Telegram Bot API (single bot, multi-chat)
-- seomcp.dev API for heavy lifting
+{
+  "plan": "growth",
+  "anthropicApiKey": "sk-ant-...",
+  "telegramBotToken": "123456:ABC-DEF...",
+  "model": "anthropic/claude-sonnet-4-20250514"
+}
+```
 
-## Status
-🏗️ Project initialized — 2026-02-14
+Or via Paddle webhook at `/webhooks/paddle`.
+
+## Env Generated on VPS
+
+```bash
+AGENT_ID=agent-xxx
+ANTHROPIC_API_KEY=sk-ant-...
+TELEGRAM_BOT_TOKEN=123456:ABC-DEF...
+PLAN=growth
+MODEL=anthropic/claude-sonnet-4-20250514
+```
+
+The agent reads these and does its thing. Core doesn't care about site URLs or what the agent optimizes.
+
+## Setup
+
+```bash
+wrangler secret put SEO_SAAS_API_KEY
+wrangler secret put HETZNER_API_TOKEN
+wrangler secret put HETZNER_SNAPSHOT_ID
+wrangler secret put PADDLE_WEBHOOK_SECRET
+
+npm run deploy
+```
+
+## Plan → Hardware
+
+| Plan | Server | Specs | Cost |
+|------|--------|-------|------|
+| growth | cx21 | 2 vCPU, 4GB | ~$5/mo |
+| pro | cx31 | 2 vCPU, 8GB | ~$9/mo |
+| agency | cx41 | 4 vCPU, 16GB | ~$18/mo |
+| enterprise | cx51 | 8 vCPU, 32GB | ~$35/mo |
+
+Model is independent of plan. Customer chooses any OpenClaw-compatible model.

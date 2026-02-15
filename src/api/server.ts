@@ -29,6 +29,8 @@ import {
   getDeploymentByServerId,
   updateDeploymentState,
   listDeploymentsByState,
+  isEventProcessed,
+  recordEventProcessed,
 } from "../db/queries.js";
 import type { Plan, Deployment } from "../db/queries.js";
 import { provisionCustomer } from "../provisioning/provision.js";
@@ -39,6 +41,7 @@ import { deployBot, destroyBot } from "../provisioning/deploy.js";
 import { getServer, deleteServer, listServers, checkServerLimit } from "../provisioning/hetzner.js";
 import { startReaper } from "../provisioning/reaper.js";
 import { apiKeyAuth } from "./middleware/auth.js";
+import { alertReconciliationIssues } from "../services/alerts.js";
 
 // ─── App Setup ───────────────────────────────────────────────────
 
@@ -294,7 +297,15 @@ app.post("/webhooks/lemonsqueezy", async (c) => {
     };
 
     const eventName = event.meta.event_name;
-    safeLog.info(`LS webhook: ${eventName}`);
+    const eventId = event.data.id;
+    
+    // Idempotency check: have we already processed this event?
+    if (isEventProcessed(db, eventId)) {
+      safeLog.info(`LS webhook: ${eventName} (id: ${eventId}) already processed — skipping`);
+      return c.json({ received: true, action: "already_processed" });
+    }
+    
+    safeLog.info(`LS webhook: ${eventName} (id: ${eventId})`);
 
     switch (eventName) {
       case "subscription_created": {
@@ -328,6 +339,7 @@ app.post("/webhooks/lemonsqueezy", async (c) => {
             ls_subscription_id: event.data.id,
           });
 
+          recordEventProcessed(db, eventId, eventName, "updated_existing");
           return c.json({ received: true, action: "updated_existing", customer_id: existing.id });
         }
 
@@ -351,6 +363,7 @@ app.post("/webhooks/lemonsqueezy", async (c) => {
           ls_subscription_id: event.data.id,
         });
 
+        recordEventProcessed(db, eventId, eventName, "provisioned");
         return c.json({
           received: true,
           action: "provisioned",
@@ -396,6 +409,7 @@ app.post("/webhooks/lemonsqueezy", async (c) => {
           });
         }
 
+        recordEventProcessed(db, eventId, eventName, "updated");
         return c.json({ received: true, action: "updated" });
       }
 
@@ -415,6 +429,7 @@ app.post("/webhooks/lemonsqueezy", async (c) => {
           ls_subscription_id: event.data.id,
         });
 
+        recordEventProcessed(db, eventId, eventName, "deprovisioned");
         return c.json({
           received: true,
           action: "deprovisioned",
@@ -434,6 +449,7 @@ app.post("/webhooks/lemonsqueezy", async (c) => {
           });
         }
 
+        recordEventProcessed(db, eventId, eventName, "suspended");
         return c.json({ received: true, action: "suspended" });
       }
 
@@ -449,10 +465,12 @@ app.post("/webhooks/lemonsqueezy", async (c) => {
           });
         }
 
+        recordEventProcessed(db, eventId, eventName, "payment_recorded");
         return c.json({ received: true, action: "payment_recorded" });
       }
 
       default:
+        recordEventProcessed(db, eventId, eventName, "ignored");
         return c.json({ received: true, action: "ignored", event: eventName });
     }
   } catch (error) {
@@ -711,6 +729,114 @@ api.delete("/deploy/:serverId", async (c) => {
 
     await destroyBot(serverId);
     return c.json({ success: true, message: `Server ${serverId} destroyed` });
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Unknown error";
+    return c.json({ error: redactApiKeys(message) }, 500);
+  }
+});
+
+// ─── Reconciliation (Admin) ──────────────────────────────────────
+
+/**
+ * Reconcile customers with LS billing state.
+ * Reports discrepancies between local DB and expected state.
+ * 
+ * Query params:
+ * - fix: boolean — if true, attempt to auto-fix issues
+ */
+api.get("/admin/reconcile", async (c) => {
+  try {
+    const fix = c.req.query("fix") === "true";
+    const issues: Array<{
+      type: string;
+      customer_id: string;
+      description: string;
+      fixed?: boolean;
+    }> = [];
+
+    // 1. Find customers with LS subscription but cancelled locally
+    const activeWithLSSub = db.prepare(`
+      SELECT * FROM customers 
+      WHERE ls_subscription_id IS NOT NULL 
+        AND status = 'cancelled'
+    `).all() as Customer[];
+
+    for (const customer of activeWithLSSub) {
+      issues.push({
+        type: "mismatched_status",
+        customer_id: customer.id,
+        description: `Has LS subscription (${customer.ls_subscription_id}) but status is '${customer.status}'`,
+      });
+
+      if (fix) {
+        updateCustomer(db, customer.id, { status: "active" });
+        issues[issues.length - 1].fixed = true;
+      }
+    }
+
+    // 2. Find active customers without LS subscription
+    const activeNoLS = db.prepare(`
+      SELECT * FROM customers 
+      WHERE status = 'active' 
+        AND ls_subscription_id IS NULL
+        AND created_at < datetime('now', '-1 hour')
+    `).all() as Customer[];
+
+    for (const customer of activeNoLS) {
+      issues.push({
+        type: "missing_ls_subscription",
+        customer_id: customer.id,
+        description: `Active but no LS subscription (created ${customer.created_at})`,
+      });
+    }
+
+    // 3. Find duplicate telegram_chat_id
+    const duplicates = db.prepare(`
+      SELECT telegram_chat_id, COUNT(*) as count 
+      FROM customers 
+      GROUP BY telegram_chat_id 
+      HAVING count > 1
+    `).all() as { telegram_chat_id: string; count: number }[];
+
+    for (const dup of duplicates) {
+      issues.push({
+        type: "duplicate_chat_id",
+        customer_id: dup.telegram_chat_id,
+        description: `Telegram chat ID ${dup.telegram_chat_id} appears ${dup.count} times`,
+      });
+    }
+
+    // 4. Find customers with deployments but no cron job
+    const noCron = db.prepare(`
+      SELECT c.* FROM customers c
+      LEFT JOIN deployments d ON c.id = d.id
+      WHERE d.id IS NOT NULL
+        AND c.audit_cron_id IS NULL
+        AND c.status = 'active'
+    `).all() as Customer[];
+
+    for (const customer of noCron) {
+      issues.push({
+        type: "missing_cron",
+        customer_id: customer.id,
+        description: `Has deployment but no audit cron job`,
+      });
+    }
+
+    // Send alert if issues found (fire-and-forget)
+    if (issues.length > 0) {
+      alertReconciliationIssues(issues.length, issues).catch((err) => {
+        console.error("[reconcile] Failed to send alert:", err);
+      });
+    }
+
+    return c.json({
+      checked_at: new Date().toISOString(),
+      total_customers: countCustomers(db),
+      issues_found: issues.length,
+      auto_fixed: fix ? issues.filter(i => i.fixed).length : 0,
+      issues,
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
     return c.json({ error: redactApiKeys(message) }, 500);

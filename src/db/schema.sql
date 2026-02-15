@@ -99,6 +99,15 @@ CREATE TABLE IF NOT EXISTS deployments (
 CREATE INDEX IF NOT EXISTS idx_deployments_state ON deployments(state);
 CREATE INDEX IF NOT EXISTS idx_deployments_server ON deployments(server_id);
 
+-- Processed webhooks (idempotency)
+CREATE TABLE IF NOT EXISTS processed_events (
+  event_id TEXT PRIMARY KEY,         -- LS event ID (data.id from webhook)
+  event_name TEXT NOT NULL,          -- subscription_created/cancelled/etc
+  processed_at TEXT NOT NULL DEFAULT (datetime('now')),
+  result TEXT                        -- success/warning/error + details
+);
+CREATE INDEX IF NOT EXISTS idx_processed_events_name ON processed_events(event_name);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_customers_status ON customers(status);
 CREATE INDEX IF NOT EXISTS idx_customers_plan ON customers(plan);
